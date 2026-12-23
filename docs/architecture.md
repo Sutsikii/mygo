@@ -1957,7 +1957,7 @@ refuses `/__mygo/` requests whose `Sec-Fetch-Site` is cross-site or
 same-site, or whose `Origin` is another's; `post` must have an `Origin`.
 Another site in the same browser cannot load `bridge.js` with a `<script>`
 tag either. Its tests run with the tag (`go test -tags mygo_devbrowser
--run DevBrowser .`), which CI does.
+-run DevBrowser .`), which `TestDevBrowserTagged` runs within `go test`.
 
 ### Plugins
 

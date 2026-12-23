@@ -285,9 +285,6 @@ jobs:
       - name: Test without the inspector, as production builds
         if: runner.os == 'Linux'
         run: go test -tags mygo_noinspector ./ui .
-      # The browser tabs of mygo dev, in the builds it makes alone.
-      - name: Test the browser tabs of mygo dev
-        run: go test -tags mygo_devbrowser -run DevBrowser .
       # 32-bit targets (386, arm) lay styles out with smaller pointers
       # (internal/styleattr/units32.go): ui starts there, and its styles
       # merge, intern and hash, on 386, which the runner runs as it is.
