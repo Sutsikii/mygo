@@ -24,75 +24,95 @@
     },
     "packages/cli": {
       "name": "mygo-cli",
-      "version": "0.3.7",
+      "version": "1.0.0-beta.15",
       "bin": {
         "mygo": "bin/mygo.js",
       },
       "optionalDependencies": {
-        "@egoist/mygo-cli-darwin-arm64": "0.3.7",
-        "@egoist/mygo-cli-darwin-x64": "0.3.7",
-        "@egoist/mygo-cli-linux-arm64": "0.3.7",
-        "@egoist/mygo-cli-linux-x64": "0.3.7",
-        "@egoist/mygo-cli-win32-arm64": "0.3.7",
-        "@egoist/mygo-cli-win32-x64": "0.3.7",
+        "@egoist/mygo-cli-darwin-arm64": "1.0.0-beta.15",
+        "@egoist/mygo-cli-darwin-x64": "1.0.0-beta.15",
+        "@egoist/mygo-cli-linux-arm64": "1.0.0-beta.15",
+        "@egoist/mygo-cli-linux-x64": "1.0.0-beta.15",
+        "@egoist/mygo-cli-win32-arm64": "1.0.0-beta.15",
+        "@egoist/mygo-cli-win32-x64": "1.0.0-beta.15",
       },
     },
     "packages/cli/npm/darwin-arm64": {
       "name": "@egoist/mygo-cli-darwin-arm64",
-      "version": "0.3.7",
+      "version": "1.0.0-beta.15",
     },
     "packages/cli/npm/darwin-x64": {
       "name": "@egoist/mygo-cli-darwin-x64",
-      "version": "0.3.7",
+      "version": "1.0.0-beta.15",
     },
     "packages/cli/npm/linux-arm64": {
       "name": "@egoist/mygo-cli-linux-arm64",
-      "version": "0.3.7",
+      "version": "1.0.0-beta.15",
     },
     "packages/cli/npm/linux-x64": {
       "name": "@egoist/mygo-cli-linux-x64",
-      "version": "0.3.7",
+      "version": "1.0.0-beta.15",
     },
     "packages/cli/npm/win32-arm64": {
       "name": "@egoist/mygo-cli-win32-arm64",
-      "version": "0.3.7",
+      "version": "1.0.0-beta.15",
     },
     "packages/cli/npm/win32-x64": {
       "name": "@egoist/mygo-cli-win32-x64",
-      "version": "0.3.7",
+      "version": "1.0.0-beta.15",
     },
     "packages/runtime": {
       "name": "mygo-runtime",
-      "version": "0.3.7",
+      "version": "1.0.0-beta.15",
+    },
+    "plugins/audiocapture": {
+      "name": "@mygo-plugins/audiocapture",
+      "version": "1.0.0-beta.15",
+      "devDependencies": {
+        "mygo-runtime": "^1.0.0-beta.15",
+      },
+      "peerDependencies": {
+        "mygo-runtime": "^1.0.0-beta.15",
+      },
     },
     "plugins/fetch": {
       "name": "@mygo-plugins/fetch",
-      "version": "0.3.7",
+      "version": "1.0.0-beta.15",
       "devDependencies": {
-        "mygo-runtime": "^0.3.7",
+        "mygo-runtime": "^1.0.0-beta.15",
       },
       "peerDependencies": {
-        "mygo-runtime": "^0.3.7",
+        "mygo-runtime": "^1.0.0-beta.15",
       },
     },
     "plugins/sqlite": {
       "name": "@mygo-plugins/sqlite",
-      "version": "0.3.7",
+      "version": "1.0.0-beta.15",
       "devDependencies": {
-        "mygo-runtime": "^0.3.7",
+        "mygo-runtime": "^1.0.0-beta.15",
       },
       "peerDependencies": {
-        "mygo-runtime": "^0.3.7",
+        "mygo-runtime": "^1.0.0-beta.15",
+      },
+    },
+    "plugins/watch": {
+      "name": "@mygo-plugins/watch",
+      "version": "1.0.0-beta.15",
+      "devDependencies": {
+        "mygo-runtime": "^1.0.0-beta.15",
+      },
+      "peerDependencies": {
+        "mygo-runtime": "^1.0.0-beta.15",
       },
     },
     "plugins/websocket": {
       "name": "@mygo-plugins/websocket",
-      "version": "0.3.7",
+      "version": "1.0.0-beta.15",
       "devDependencies": {
-        "mygo-runtime": "^0.3.7",
+        "mygo-runtime": "^1.0.0-beta.15",
       },
       "peerDependencies": {
-        "mygo-runtime": "^0.3.7",
+        "mygo-runtime": "^1.0.0-beta.15",
       },
     },
     "website": {
@@ -101,7 +121,6 @@
         "@base-ui/react": "^1.8.0",
         "@fontsource-variable/geist": "^5.3.0",
         "@fontsource-variable/geist-mono": "^5.3.0",
-        "@shikijs/magic-move": "^4.5.0",
         "@tanstack/react-router": "^1.170.40",
         "@tanstack/react-start": "^1.168.59",
         "@tanstack/start-static-server-functions": "^1.167.38",
@@ -113,6 +132,7 @@
         "react-dom": "^19.3.0",
         "shadcn": "^4.21.0",
         "tw-animate-css": "^1.4.0",
+        "yaml": "^2.9.1",
       },
       "devDependencies": {
         "@tailwindcss/vite": "^4.3.3",
@@ -369,9 +389,13 @@
 
     "@modelcontextprotocol/sdk": ["@modelcontextprotocol/sdk@1.31.0", "", { "dependencies": { "@hono/node-server": "^1.19.9 || ^2.0.5", "ajv": "^8.17.1", "ajv-formats": "^3.0.1", "content-type": "^1.0.5", "cors": "^2.8.5", "cross-spawn": "^7.0.5", "eventsource": "^3.0.2", "eventsource-parser": "^3.0.0", "express": "^5.2.1", "express-rate-limit": "^8.2.1", "hono": "^4.11.4", "jose": "^6.1.3", "json-schema-typed": "^8.0.2", "pkce-challenge": "^5.0.0", "raw-body": "^3.0.0", "zod": "^3.25 || ^4.0", "zod-to-json-schema": "^3.25.1" }, "peerDependencies": { "@cfworker/json-schema": "^4.1.1" }, "optionalPeers": ["@cfworker/json-schema"] }, "sha512-UvTMgnNlnIBO/22ob2RcVGDlcvOslQs8T59+FTGdA0L27a39fdGF/EDETNtDVK4DZGpwomlsYpRdA8UXcVL/pw=="],
 
+    "@mygo-plugins/audiocapture": ["@mygo-plugins/audiocapture@workspace:plugins/audiocapture"],
+
     "@mygo-plugins/fetch": ["@mygo-plugins/fetch@workspace:plugins/fetch"],
 
     "@mygo-plugins/sqlite": ["@mygo-plugins/sqlite@workspace:plugins/sqlite"],
+
+    "@mygo-plugins/watch": ["@mygo-plugins/watch@workspace:plugins/watch"],
 
     "@mygo-plugins/websocket": ["@mygo-plugins/websocket@workspace:plugins/websocket"],
 
@@ -470,8 +494,6 @@
     "@shikijs/engine-oniguruma": ["@shikijs/engine-oniguruma@4.4.3", "", { "dependencies": { "@shikijs/types": "4.4.3", "@shikijs/vscode-textmate": "^10.0.2" } }, "sha512-EcOQkxdxGQrc1Row/cC2c96/v1dbZqGnEVu1qTuT/MJmp6+cXCvQussowVmCv5Tqr3KuY3c7IbM6HTW3LJ1k9w=="],
 
     "@shikijs/langs": ["@shikijs/langs@4.4.3", "", { "dependencies": { "@shikijs/types": "4.4.3" } }, "sha512-ePic0yfAJGOF83D5wBHK/00EjK65oahBYxFk5epgq33WRv7X9UuxLEV8PtR0szC0z8dl7INIpIodB99JRFlR+A=="],
-
-    "@shikijs/magic-move": ["@shikijs/magic-move@4.5.0", "", { "dependencies": { "diff-match-patch-es": "^2.0.1", "ohash": "^2.0.12" }, "peerDependencies": { "react": "^18.2.0 || ^19.0.0", "shiki": "^4.0.0", "solid-js": "^1.9.1", "svelte": "^5.0.0-0", "vue": "^3.4.0" }, "optionalPeers": ["react", "shiki", "solid-js", "svelte", "vue"] }, "sha512-5odJkSvOtEXb/BXg7YH0e5Cneao2iefa3Kdjg2zamAbuj63d5cdD4uqxqAKnu3it1dCEKadk8KDHGsNALjT6fA=="],
 
     "@shikijs/primitive": ["@shikijs/primitive@4.4.3", "", { "dependencies": { "@shikijs/types": "4.4.3", "@shikijs/vscode-textmate": "^10.0.2", "@types/hast": "^3.0.5" } }, "sha512-m0wBeLDQDeIxRdUmrCPdQqfuUamDwRL5isCfYbguKD6NiaKpVbsv+3J81DyIKgNW5h4WAIIr8T4EkgQrBBxvaQ=="],
 
@@ -754,8 +776,6 @@
     "devlop": ["devlop@1.1.0", "", { "dependencies": { "dequal": "^2.0.0" } }, "sha512-RWmIqhcFf1lRYBvNmr7qTNuyCt/7/ns2jbpp1+PalgE/rDQcBT0fioSMUpJ93irlUhC5hrg4cYqe6U+0ImW0rA=="],
 
     "diff": ["diff@8.0.4", "", {}, "sha512-DPi0FmjiSU5EvQV0++GFDOJ9ASQUVFh5kD+OzOnYdi7n3Wpm9hWWGfB/O2blfHcMVTL5WkQXSnRiK9makhrcnw=="],
-
-    "diff-match-patch-es": ["diff-match-patch-es@2.0.1", "", {}, "sha512-+Sl+/H47ArQiKPp8fA307M1RwyCwFqNhggw0mAEFherLNL/J2ZUFZsnELj65Cir91VfVPx3jlNzeKBdr+QAFTw=="],
 
     "dot-prop": ["dot-prop@6.0.1", "", { "dependencies": { "is-obj": "^2.0.0" } }, "sha512-tE7ztYzXHIeyvc7N+hR3oi7FIbf/NIjVP9hmAt3yMXzrQ072/fpjGLx2GxNxGxUl5V73MEqYzioOMoVhGMJ5cA=="],
 
@@ -1127,8 +1147,6 @@
 
     "object-treeify": ["object-treeify@1.1.33", "", {}, "sha512-EFVjAYfzWqWsBMRHPMAXLCDIJnpMhdWAqR7xG6M6a2cs6PMFpl/+Z20w9zDW4vkxOFfddegBKq9Rehd0bxWE7A=="],
 
-    "ohash": ["ohash@2.0.12", "", {}, "sha512-65S/5gk9YSsaRjcyf7Nfa6h/d3E8/1gslpXfI4W7Dxn/oap8IKRuNT5VXkLQ1YFKIEg4apRY4Pj6aiwFzrDdmw=="],
-
     "on-finished": ["on-finished@2.4.1", "", { "dependencies": { "ee-first": "1.1.1" } }, "sha512-oVlzkg3ENAhCk2zdv7IJwd/QUD4z2RxRwpkcGY8psCVcCYZNq4wYnVWALHM+brtuJjePWiYF/ClmuDr8Ch5+kg=="],
 
     "once": ["once@1.4.0", "", { "dependencies": { "wrappy": "1" } }, "sha512-lNaJgI+2Q5URQBkccEKHTQOPaXdUxnZZElQTZY0MFUAuaEqe1E+Nyvgdz/aIyNi6Z9MzO5dv1H8n58/GELp3+w=="],
@@ -1416,6 +1434,8 @@
     "xmlbuilder2": ["xmlbuilder2@4.0.3", "", { "dependencies": { "@oozcitak/dom": "^2.0.2", "@oozcitak/infra": "^2.0.2", "@oozcitak/util": "^10.0.0", "js-yaml": "^4.1.1" } }, "sha512-bx8Q1STctnNaaDymWnkfQLKofs0mGNN7rLLapJlGuV3VlvegD7Ls4ggMjE3aUSWItCCzU0PEv45lI87iSigiCA=="],
 
     "yallist": ["yallist@3.1.1", "", {}, "sha512-a4UGQaWPH59mOXUYnAG2ewncQS4i4F43Tv3JoAM+s2VDAmS9NsK8GpDMLrCHPksFT7h3K6TOoUNn2pb7RoXx4g=="],
+
+    "yaml": ["yaml@2.9.1", "", { "bin": { "yaml": "bin.mjs" } }, "sha512-3NxN8+78OdzbT7C/WjGsyfPAtJaN3FNDsWxv7Y7mcDsT/oOmgW8BpyQQFFBnvZE3j9Y2Sdz1ULFLezL7Eb2yFw=="],
 
     "yocto-spinner": ["yocto-spinner@1.2.2", "", { "dependencies": { "yoctocolors": "^2.1.1" } }, "sha512-DODGl1wJjA/s5pnJFKau9lIYHT81lnhob1i3e1TjxZRxEhWRKl74nTbWE6H5KlkViQQTo/Z29YFdxzTZAMY3ng=="],
 

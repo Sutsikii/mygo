@@ -5,9 +5,9 @@ Sparkle, on every platform: it checks for updates in the background, shows
 the release notes of a new version and offers to install it, skip it or
 remind the user later, then downloads it with a progress bar and relaunches
 the app into it. It is all Go, with no npm package, and works in apps of
-web pages and of [native UI](../ui/README.md) alike. Its window is a web page, or
-native UI with [`native.Plugin`](#native-ui), for apps that show no web
-page at all.
+web pages and of [native UI](../ui/README.md) alike. Its window is drawn in
+native UI, so it needs no webview: neither WebKitGTK on Linux nor the
+WebView2 Runtime on Windows.
 
 It is built on `mygo.Updater`, so the app must be built with updates: see
 [auto-updates](../updates.md) to sign and publish them.
@@ -28,8 +28,9 @@ func main() {
 }
 ```
 
-- It checks in the background once a day, the first time 10 seconds after
-  launch when a check is due. When a new version is out, a window shows its
+- It checks in the background 10 seconds after launch, then once a day
+  while the app runs, so a version that came out since the app last ran
+  shows when it opens again. When a new version is out, a window shows its
   release notes and offers **Install Update**, **Remind Me Later** and
   **Skip This Version**. Background checks do not offer a skipped version
   again, but offer the next one.
@@ -37,7 +38,7 @@ func main() {
   relaunch; otherwise the update runs at the next launch.
 - With the window's "Automatically download and install updates in the
   future" checked, background checks install updates without asking, and
-  they run at the next launch.
+  they run at the next launch, unless the app sets `OfferRelaunch`.
 
 Builds that cannot update themselves, such as development builds and apps
 installed by a package manager, never check in the background, and the
@@ -75,6 +76,7 @@ window to the front.
 mygo.Use(updater.New(updater.Options{
 	Interval:               12 * time.Hour, // between checks (default a day)
 	DisableAutomaticChecks: true,           // until SetAutomaticChecks(true)
+	OfferRelaunch:          true,           // after installing in the background too
 	Icon:                   iconPNG,        // default: icon.png among the resources
 }))
 ```
@@ -83,19 +85,42 @@ mygo.Use(updater.New(updater.Options{
 - `DisableAutomaticChecks` turns background checks off until
   `SetAutomaticChecks(true)`, for apps that ask the user first or only
   check from the menu.
+- `OfferRelaunch` shows the window offering to relaunch once an update
+  found in the background is installed without asking, as after the user
+  installs one. Otherwise such an update runs at the next launch, and the
+  window offers to relaunch into it only when the user checks for updates.
 - `Icon` is the PNG image of the window; by default, `icon.png` among the
   app's resources, the icon that `mygo build` uses, when there is one.
 - `Language` and `Strings` choose and change the window's texts (see
   [languages](#languages)).
+- `ErrorDetail` is the detail line the window shows under the message of
+  an error. By default it is the error's own text, which names the
+  framework and is not translated. An app that shows its users something
+  else returns that text instead, or an empty string to hide the line, as
+  it logs the error itself. It is called on the goroutine of the check,
+  not on the main thread, so it must be safe to call from any goroutine:
+
+```go
+updater.New(updater.Options{
+	ErrorDetail: func(err error) string {
+		log.Print("the update check failed: ", err)
+		return "The update server is unreachable. Try again later."
+	},
+})
+```
+
 
 ## Preferences
 
 The user's choices are kept in `updater.json` in `PathUserData`.
 `AutomaticChecks` and `AutomaticDownloads` read them and
 `SetAutomaticChecks` and `SetAutomaticDownloads` change them, for a
-preferences page; `LastCheck` returns when the app last checked.
+preferences page; `LastCheck` returns when the app last checked, and
+`AvailableVersion` the newer version it found, for a badge or a settings
+row ("Version 1.4 is available"): empty before a check, after one that
+failed or found nothing, and for a skipped version.
 `OnChange` calls a function on the main thread whenever one of them
-changed, after a check or an answer in the update window as well, so the
+changed, after a check (`AvailableVersion` too) or an answer in the update window as well, so the
 page can show them again:
 
 ```go
@@ -110,6 +135,11 @@ updater.OnChange(func() {
 	})
 })
 ```
+
+`OnInstalled` calls a function on the main thread once an update is
+installed, from the update window or in the background, before the app
+relaunches into it. On Windows and Linux the app's executable is the new
+version's by then, so an app can start its helper processes on it early.
 
 Sparkle asks on the second launch whether to check automatically: apps
 that want to ask set `DisableAutomaticChecks` and call `SetAutomaticChecks`
@@ -135,6 +165,12 @@ mygo.Use(updater.New(updater.Options{
 }))
 ```
 
+A window speaks the language the app shows when its check begins, and keeps
+it while it is open. After `App.SetLocale`, or a change of the user's
+languages while the app follows them, the next window takes the new one, as
+does an item that `MenuItem` returns then: an app that rebuilds its menu in
+`App.OnLocaleChanged` gets "Check for Updates…" in the new language.
+
 Some texts are formats, such as `AvailableMessage`, whose arguments are the
 app's name, the new version and the running one: indexed verbs (`%[2]s`)
 let a language order them. `mygo.Use` fails when a format does not fit its
@@ -145,35 +181,12 @@ Languages written from right to left, such as Arabic and Hebrew, get a
 mirrored window, and release notes take the direction of the language
 they are written in.
 
-## Native UI
-
-The window of `updater.Plugin` is a web page, so it needs WebKitGTK on
-Linux and the WebView2 Runtime on Windows 10 even in an app whose own
-windows all show [native UI](../ui/README.md). Package `native` draws the same
-window in native UI instead, and needs no webview:
-
-```go
-import (
-	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/plugins/updater"
-	"github.com/egoist/mygo/plugins/updater/native"
-)
-
-func main() {
-	mygo.Use(native.Plugin) // or native.New(updater.Options{...})
-	// ...
-}
-```
-
-It takes the same options and speaks the same languages, and everything
-else is package `updater`'s: `updater.MenuItem()`,
-`updater.CheckForUpdates()` and the preferences work as with
-`updater.Plugin`. Use one of the two plugins only. The window looks the
-same; its release notes are the same Markdown, with text to select and
-links that open in the browser.
-
 ## Your own update UI
 
 The window is one way to offer updates. For an interface of your own, such
-as a banner in the app's page, use `mygo.Updater` instead of the plugin:
-see [your own update UI](../updates.md#your-own-update-ui).
+as a banner in the app's page or a mobile settings view, use `mygo.Updater`
+instead of the plugin: see
+[your own update UI](../updates.md#your-own-update-ui).
+`updater.LocalizedStrings(locale)` returns the plugin's built-in `Strings`
+matching `locale` (falling back to English), without registering the plugin,
+so custom views can reuse the same translations.

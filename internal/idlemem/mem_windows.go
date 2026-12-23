@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"syscall"
 	"unsafe"
@@ -84,28 +85,91 @@ func descendants(pid int) []int {
 	for err := syscall.Process32First(snap, &e); err == nil; err = syscall.Process32Next(snap, &e) {
 		children[int(e.ParentProcessID)] = append(children[int(e.ParentProcessID)], int(e.ProcessID))
 	}
-	// A parent's ID may have been reused by a process it did not start.
+	return startedBy(pid, children, started)
+}
+
+// startedBy returns the descendants of pid among children, processes by
+// their parent's ID. A process keeps that ID once its parent exited, when
+// Windows may give it to another process, as to the app: only those that
+// started after their parent are its children. Others may be the desktop's
+// own, which stop would end.
+func startedBy(pid int, children map[int][]int, started func(pid int) (int64, bool)) []int {
 	seen := map[int]bool{pid: true}
 	var out []int
-	for queue := children[pid]; len(queue) > 0; queue = queue[1:] {
-		if seen[queue[0]] {
+	for queue := []int{pid}; len(queue) > 0; queue = queue[1:] {
+		parent, ok := started(queue[0])
+		if !ok {
 			continue
 		}
-		seen[queue[0]] = true
-		out = append(out, queue[0])
-		queue = append(queue, children[queue[0]]...)
+		for _, c := range children[queue[0]] {
+			if at, ok := started(c); !ok || at < parent || seen[c] {
+				continue
+			}
+			seen[c] = true
+			out = append(out, c)
+			queue = append(queue, c)
+		}
 	}
 	return out
 }
 
+// started returns when a process started, in 100-nanosecond intervals.
+func started(pid int) (int64, bool) {
+	h, err := syscall.OpenProcess(processQueryLimitedInformation, false, uint32(pid))
+	if err != nil {
+		return 0, false
+	}
+	defer syscall.CloseHandle(h)
+	var created, exited, kernel, user syscall.Filetime
+	if syscall.GetProcessTimes(h, &created, &exited, &kernel, &user) != nil {
+		return 0, false
+	}
+	return int64(created.HighDateTime)<<32 | int64(created.LowDateTime), true
+}
+
 // stop ends the app and the processes it ran, as Windows has no signal
-// to ask it to quit.
-func stop(p *os.Process, procs []int) {
-	p.Kill()
-	for _, pid := range procs[1:] {
-		if h, err := syscall.OpenProcess(processTerminate, false, uint32(pid)); err == nil {
-			syscall.TerminateProcess(h, 1)
+// to ask it to quit, and returns once all have exited, with those they
+// started since usage looked. TerminateProcess only starts ending a
+// process, and the next run's WebView2 could otherwise meet this run's
+// browser still exiting, which holds the user data folder they share.
+func stop(_ *os.Process, procs []int) error {
+	// A handle on a process keeps its ID from going to another process,
+	// which descendants would take for one of the app's.
+	held := map[int]syscall.Handle{}
+	defer func() {
+		for _, h := range held {
 			syscall.CloseHandle(h)
 		}
+	}()
+	app := procs[0]
+	for range 10 {
+		var ending []syscall.Handle
+		for _, pid := range procs {
+			if _, ok := held[pid]; ok {
+				continue
+			}
+			h, err := syscall.OpenProcess(processTerminate|syscall.SYNCHRONIZE, false, uint32(pid))
+			if err != nil {
+				continue // gone already
+			}
+			held[pid] = h
+			ending = append(ending, h)
+		}
+		if len(ending) == 0 {
+			return nil
+		}
+		for _, h := range ending {
+			syscall.TerminateProcess(h, 1)
+		}
+		for _, h := range ending {
+			if ev, _ := syscall.WaitForSingleObject(h, 10_000); ev != syscall.WAIT_OBJECT_0 {
+				return errors.New("a process of the app still runs 10s after it was ended")
+			}
+		}
+		if _, ok := held[app]; !ok {
+			return nil // its ID may be another process's now
+		}
+		procs = descendants(app)
 	}
+	return errors.New("the app's processes kept starting others as they were ended")
 }

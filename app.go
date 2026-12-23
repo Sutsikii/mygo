@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo/internal/platform"
 )
@@ -26,6 +27,24 @@ const (
 	ActivationPolicyProhibited ActivationPolicy = "prohibited"
 )
 
+// DMABUFRenderer says whether WebKitGTK draws web pages with its DMA-BUF
+// renderer on Linux; see Application.SetDMABUFRenderer.
+type DMABUFRenderer string
+
+// DMA-BUF renderer settings.
+const (
+	// DMABUFRendererOff turns the renderer off, unless the user set
+	// WEBKIT_DISABLE_DMABUF_RENDERER: the default.
+	DMABUFRendererOff DMABUFRenderer = "off"
+	// DMABUFRendererOn leaves the renderer to WebKitGTK, which uses it
+	// wherever it can.
+	DMABUFRendererOn DMABUFRenderer = "on"
+	// DMABUFRendererAuto leaves the renderer on where the host is known to
+	// draw with it: on Wayland, with a GPU of Mesa's, outside containers
+	// and virtual machines. Elsewhere it is off.
+	DMABUFRendererAuto DMABUFRenderer = "auto"
+)
+
 // Application controls the event loop and the lifecycle of the process.
 // Use the App singleton.
 type Application struct {
@@ -33,6 +52,7 @@ type Application struct {
 	name      string
 	version   string
 	policy    ActivationPolicy
+	dmabuf    DMABUFRenderer
 	running   bool
 	ready     bool
 	readyCh   chan struct{}
@@ -40,21 +60,36 @@ type Application struct {
 	menu      *Menu
 	menuSet   bool
 	paths     map[PathName]string
-	finished  sync.Once
+	// stateStore is the WindowStateStore, or nil for the file.
+	stateStore WindowStateStore
+	finished   sync.Once
 
 	// quitting is only touched on the main thread.
 	quitting    bool
+	stopping    bool // the quit sequence ran: the event loop is to stop (main thread)
+	ended       bool // the event loop stopped: finish runs (main thread)
 	relaunch    bool // Relaunch: start again once quit (main thread)
 	initialized bool // Run initialized the backend (main thread)
 
+	// relaunchArgs are Relaunch's arguments, nil for the ones the app
+	// started with (main thread).
+	relaunchArgs []string
+
 	// Dock controls the Dock icon on macOS.
 	Dock *Dock
+	// JumpList controls the jump list of the taskbar button on Windows.
+	JumpList *JumpList
 
 	onReady           listeners[func()]
 	onWindowAllClosed listeners[func()]
 	onBeforeQuit      listeners[func(*QuitEvent)]
 	onWillQuit        listeners[func(*QuitEvent)]
+	onQuitCanceled    listeners[func()]
 	onQuit            listeners[func()]
+	onMemoryWarning   listeners[func()]
+	// saveState and keepingState are guarded by mu.
+	saveState         func() []byte
+	keepingState      bool
 	onActivate        listeners[func(bool)]
 	onDidBecomeActive listeners[func()]
 	onDidResignActive listeners[func()]
@@ -63,10 +98,18 @@ type Application struct {
 	onWindowCreated   listeners[func(*Window)]
 
 	onNotificationClick listeners[func(string)]
+
+	// fileExtensions is the immutable set of runtime extensions. mu guards
+	// replacing it and taking a snapshot for command-line file delivery.
+	fileExtensions map[string]struct{}
 }
 
+// updatedStart, when set (updater_start.go), judges a start after an
+// update, before anything else of the app's.
+var updatedStart func()
+
 // App is the application singleton.
-var App = &Application{readyCh: make(chan struct{}), Dock: &Dock{}}
+var App = &Application{readyCh: make(chan struct{}), Dock: &Dock{}, JumpList: &JumpList{}}
 
 // Run starts the native event loop and blocks until the application quits.
 // It must be called from the main goroutine, usually as the last statement
@@ -76,12 +119,14 @@ var App = &Application{readyCh: make(chan struct{}), Dock: &Dock{}}
 // immediately.
 //
 // When the MYGO_GENERATE environment variable is set (see `mygo generate`),
-// Run writes the TypeScript client for the bound services to that path and
-// returns without starting the event loop.
+// Run writes the TypeScript client for the bound services to that path, or
+// nothing when the app binds none, and returns without starting the event
+// loop.
 func (a *Application) Run() error {
 	if out := os.Getenv("MYGO_GENERATE"); out != "" {
-		return WriteTypeScript(out)
+		return writeClient(out)
 	}
+	takeDevMarker()
 	if !isMainThread() {
 		return errors.New("mygo: App.Run must be called from the main goroutine")
 	}
@@ -92,23 +137,36 @@ func (a *Application) Run() error {
 	}
 	a.running = true
 	a.mu.Unlock()
+	logCrashes()
+	if updatedStart != nil {
+		updatedStart()
+	}
 	go cleanUpdateLeftovers()
 
 	b := backend()
 	if err := b.Init(appHandler{}, platform.AppOptions{
 		Name:             a.Name(),
-		ActivationPolicy: string(a.activationPolicy()),
+		ActivationPolicy: string(a.ActivationPolicy()),
+		DMABUFRenderer:   string(a.dmabuf),
+		Background:       devBackground,
 	}); err != nil {
 		return err
 	}
 	a.initialized = true
 	// Settings made before Run, which the backend could not take yet.
 	Theme.apply()
+	if load := pendingGTKCSS; load != nil {
+		pendingGTKCSS = nil
+		load()
+	}
+	a.startLocale()
 	if m := a.Dock.Menu(); m != nil {
 		b.App().SetDockMenu(m.snapshot())
 	}
 	quitOnSignals()
-	startDevBrowser()
+	if startDevBrowser != nil {
+		startDevBrowser()
+	}
 	// Run whatever was scheduled before the event loop existed.
 	b.Signal()
 	err := b.Run()
@@ -152,10 +210,47 @@ func (a *Application) IsReady() bool {
 // it.
 func (a *Application) Quit() {
 	postMain(func() {
-		if a.prepareQuit() {
+		if a.stopping {
 			backend().Quit()
+			return
+		}
+		if a.prepareQuit() {
+			a.stopLoop()
 		}
 	})
+}
+
+// stopGrace is how long the event loop has to stop once the quit sequence
+// has run, before the app finishes and exits without it; 0 waits on.
+var stopGrace = 3 * time.Second
+
+// stopLoop stops the event loop once the quit sequence has run.
+func (a *Application) stopLoop() {
+	a.loopStopping()
+	backend().Quit()
+}
+
+// loopStopping records that the quit sequence has run. Its windows closed,
+// the app must not stay behind should the event loop go on: AppKit's has
+// been seen to after a relaunch asked for from a daemon's reconnection,
+// when every later quit was taken for one already under way. A later quit
+// asks the loop to stop again (Quit, QuitRequested), and after stopGrace
+// the app finishes and exits anyway.
+func (a *Application) loopStopping() {
+	a.stopping = true
+	if stopGrace > 0 {
+		time.AfterFunc(stopGrace, func() { postMain(a.forceStop) })
+	}
+}
+
+// forceStop finishes the app and exits, should its event loop not have
+// stopped in time.
+func (a *Application) forceStop() {
+	if a.ended {
+		return
+	}
+	a.finish()
+	os.Exit(0)
 }
 
 // Exit terminates the process immediately with the given exit code,
@@ -166,6 +261,7 @@ func (a *Application) Exit(code int) {
 			w.destroy()
 		}
 		saveWindowStates()
+		backendExiting()
 	})
 	os.Exit(code)
 }
@@ -179,12 +275,14 @@ func (a *Application) prepareQuit() bool {
 	before := &QuitEvent{}
 	fire1(&a.onBeforeQuit, before)
 	if before.prevented {
+		fire(&a.onQuitCanceled)
 		return false
 	}
 	a.quitting = true
 	for _, w := range Windows() {
 		if !w.close() {
 			a.quitting = false
+			fire(&a.onQuitCanceled)
 			return false
 		}
 	}
@@ -192,27 +290,70 @@ func (a *Application) prepareQuit() bool {
 	fire1(&a.onWillQuit, will)
 	if will.prevented {
 		a.quitting = false
+		fire(&a.onQuitCanceled)
 		return false
 	}
 	// Providers are application-owned, independent of the windows just
 	// closed. Persist them before the native loop ends; callers needing
 	// error handling may Flush explicitly from a quit listener.
 	_ = Clipboard.Flush()
+	stopNativeCalls()
 	return true
+}
+
+// endSession runs the quit sequence when the OS ends the session
+// (Terminating: logout, restart or shutdown on Windows and macOS), on
+// the main thread before finish. The OS has decided, so it cannot be
+// canceled: QuitEvent.SessionEnding is set, and what OnBeforeQuit,
+// OnClose and OnWillQuit listeners prevent is ignored. A quit whose
+// sequence ran, or is running in a nested loop, already called them,
+// so they are not called again.
+func (a *Application) endSession() {
+	if a.quitting || a.stopping || a.ended {
+		return
+	}
+	a.quitting = true // the windows closing below do not quit
+	a.stopping = true // a Quit from a listener only asks the loop to stop
+	fire1(&a.onBeforeQuit, &QuitEvent{SessionEnding: true})
+	for _, w := range Windows() {
+		if w.native != nil {
+			fire1(&w.onClose, &CloseEvent{Window: w, Quitting: true})
+			w.destroy()
+		}
+	}
+	fire1(&a.onWillQuit, &QuitEvent{SessionEnding: true})
+	_ = Clipboard.Flush()
+	stopNativeCalls()
 }
 
 // finish runs once after the event loop has stopped.
 func (a *Application) finish() {
 	a.finished.Do(func() {
+		a.ended = true
+		stopNativeCalls()
+		stopFileWatches()
 		clipboardStopped = true
 		backend().Clipboard().Close()
 		saveWindowStates()
 		fire(&a.onQuit)
+		backendExiting()
 		if a.relaunch {
-			relaunchNow() // after OnQuit, which releases the single instance lock
+			// After OnQuit, which stops taking the command lines of later
+			// instances: the new one waits for this process to exit, which
+			// holds the single instance lock until then.
+			relaunchNow()
 		}
 		loop.shutdown()
 	})
+}
+
+// backendExiting tells the backend that the process is about to exit,
+// once the app has finished (or Exit was called): see
+// platform.ExitBackend. Main thread only.
+func backendExiting() {
+	if b, ok := backend().(platform.ExitBackend); ok {
+		b.Exiting()
+	}
 }
 
 // lastWindowClosed is called on the main thread when the last window has
@@ -327,7 +468,9 @@ func (a *Application) SetMenu(m *Menu) {
 	ready := a.ready
 	a.mu.Unlock()
 	if ready {
-		onMain(func() { backend().SetApplicationMenu(m.snapshot()) })
+		// The menu set last: calls may reach the main thread in
+		// another order than they assigned.
+		onMain(func() { backend().SetApplicationMenu(a.Menu().snapshot()) })
 	}
 }
 
@@ -338,7 +481,9 @@ func (a *Application) Menu() *Menu {
 	return a.menu
 }
 
-func (a *Application) activationPolicy() ActivationPolicy {
+// ActivationPolicy returns how the app appears in the Dock (macOS):
+// ActivationPolicyRegular unless SetActivationPolicy changed it.
+func (a *Application) ActivationPolicy() ActivationPolicy {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.policy == "" {
@@ -354,14 +499,39 @@ func (a *Application) SetActivationPolicy(p ActivationPolicy) {
 	running := a.running
 	a.mu.Unlock()
 	if running {
-		onMain(func() { backend().App().SetActivationPolicy(string(p)) })
+		// The policy set last: calls may reach the main thread in
+		// another order than they assigned.
+		onMain(func() { backend().App().SetActivationPolicy(string(a.ActivationPolicy())) })
 	}
+}
+
+// SetDMABUFRenderer sets whether WebKitGTK may draw web pages with its
+// DMA-BUF renderer on Linux, which MyGo turns off by default because it
+// shows blank windows on NVIDIA's driver, in virtual machines and in
+// containers. Where it works, pages scroll at several times the frame
+// rate with less CPU. WEBKIT_DISABLE_DMABUF_RENDERER, set by the user,
+// overrides it. Call it before Run; other systems ignore it.
+func (a *Application) SetDMABUFRenderer(r DMABUFRenderer) {
+	if r == DMABUFRendererAuto {
+		linkDMABUFProbe()
+	}
+	a.mu.Lock()
+	a.dmabuf = r
+	a.mu.Unlock()
 }
 
 // Focus brings the application to the foreground.
 func (a *Application) Focus() {
 	needsApp("App.Focus")
 	onMain(func() { backend().App().Activate() })
+}
+
+// IsActive reports whether the application is the active one: the app in
+// front on macOS, the app with the window that has the keyboard on Windows
+// and Linux, the focused page in browsers.
+func (a *Application) IsActive() bool {
+	needsApp("App.IsActive")
+	return onMainValue(func() bool { return backend().App().IsActive() })
 }
 
 // Hide hides all windows of the application (macOS).
@@ -392,11 +562,6 @@ func (a *Application) SetBadgeCount(n int) {
 	a.Dock.SetBadge(label)
 }
 
-// Locale returns the user's preferred locale, e.g. "en-US".
-func (a *Application) Locale() string {
-	return onMainValue(func() string { return backend().App().Locale() })
-}
-
 // AboutPanelOptions customizes the standard about panel.
 type AboutPanelOptions struct {
 	ApplicationName    string
@@ -424,18 +589,73 @@ func (a *Application) OnWindowAllClosed(fn func()) (off func()) {
 }
 
 // OnBeforeQuit is called when a quit starts, before windows are closed.
+// e.PreventDefault cancels the quit.
+//
+// When the OS ends the session (logout, restart, shutdown), on Windows
+// (WM_ENDSESSION) and macOS (the quit Apple Event's reason), OnBeforeQuit,
+// the windows' OnClose and OnWillQuit listeners are called too, with
+// e.SessionEnding set: the quit cannot be canceled, and the process may
+// be ended as soon as the listeners and OnQuit return, so they must do
+// their work synchronously, without dialogs or goroutines to wait for.
+// They are not called twice: when a quit had already called them, the
+// session's end only finishes it. On Linux, MyGo hears of no session end:
+// at shutdown, and at a logout that stops the user's processes, the app
+// gets SIGTERM, which quits like Quit, cancelable.
 func (a *Application) OnBeforeQuit(fn func(e *QuitEvent)) (off func()) {
 	return a.onBeforeQuit.add(fn, false)
 }
 
 // OnWillQuit is called after all windows have been closed, right before the
-// event loop stops.
+// event loop stops. e.PreventDefault cancels the quit, unless the OS ends
+// the session (e.SessionEnding; see OnBeforeQuit).
 func (a *Application) OnWillQuit(fn func(e *QuitEvent)) (off func()) {
 	return a.onWillQuit.add(fn, false)
 }
 
-// OnQuit is called after the event loop has stopped.
+// OnQuitCanceled is called when a quit that started was canceled: a
+// listener prevented it in OnBeforeQuit or OnWillQuit, or a window kept
+// itself open in OnClose. The windows a canceled OnWillQuit had already
+// closed stay closed. Apps that track the quit in their own state from
+// OnBeforeQuit clear it here; without this event that state would stay set
+// although the app goes on running.
+func (a *Application) OnQuitCanceled(fn func()) (off func()) {
+	return a.onQuitCanceled.add(fn, false)
+}
+
+// OnQuit is called after the event loop has stopped, and after the
+// windows' states are saved (WindowOptions.StateKey). When the OS ends
+// the session, it is called after OnBeforeQuit and OnWillQuit (see
+// OnBeforeQuit), and the process may end as soon as it returns: it is the
+// last hook, and must finish its work synchronously.
 func (a *Application) OnQuit(fn func()) (off func()) { return a.onQuit.add(fn, false) }
+
+// OnSaveState has fn give what the app needs to come back as it was, called on
+// the main thread as a phone's app goes to the background, where the system may
+// end it without a word. The next launch finds it in RestoredState. Keep it
+// small: it is written before the app may do no more. Desktops never call it,
+// but under mygo dev, which restarts the app as the code changes: it is called
+// every second there, for the app to come back as it was on every platform.
+func (a *Application) OnSaveState(fn func() []byte) {
+	a.mu.Lock()
+	a.saveState = fn
+	a.mu.Unlock()
+	a.keepStateInDevelopment()
+}
+
+// RestoredState returns what OnSaveState gave as the app went to the background,
+// if the system ended it there. Android tells when the user meant to leave, which
+// gives nil. iOS doesn't say by the time the app starts: an app the user force-quit
+// from the background gets it too. An end while the app is on screen, as a crash,
+// gives nil.
+func (a *Application) RestoredState() []byte { return restoredState() }
+
+// OnMemoryWarning is called on the main thread when the system is short of
+// memory: let go of what can be made again, as caches. Phones end apps that
+// keep too much; desktops do not report it. Native UI drops its own caches
+// after these listeners ran, and the garbage collector returns what it can.
+func (a *Application) OnMemoryWarning(fn func()) (off func()) {
+	return a.onMemoryWarning.add(fn, false)
+}
 
 // OnActivate is called when the application is re-activated, for example by
 // clicking its Dock icon (macOS). Apps usually open a window when
@@ -467,9 +687,10 @@ func (a *Application) OnOpenURL(fn func(url string)) (off func()) {
 // OnOpenFile is called when a file is opened with the application: one of
 // the types of fileAssociations in mygo.config.ts opened from the file manager,
 // a file dropped on the Dock icon (macOS), or one passed on the command
-// line. Register it before Run to receive the files the app was launched
-// with; on Windows and Linux, RequestSingleInstanceLock makes the first
-// instance get those of later ones.
+// line with an extension from fileAssociations or SetOpenFileExtensions.
+// Register it before Run to receive the files the app was launched with.
+// On Windows and Linux, RequestSingleInstanceLock makes the first instance
+// get those of later ones.
 func (a *Application) OnOpenFile(fn func(path string)) (off func()) {
 	return a.onOpenFile.add(fn, false)
 }
@@ -489,19 +710,20 @@ func (a *Application) OnWindowCreated(fn func(w *Window)) (off func()) {
 	return a.onWindowCreated.add(fn, false)
 }
 
-// ClearBrowsingData deletes what the app's pages stored: cookies, local
-// and session storage, IndexedDB, service workers and caches, e.g. when the
-// user signs out. Open pages keep what they hold in memory until they are
-// reloaded.
+// ClearBrowsingData deletes what the app's pages stored in the default
+// session: cookies, local and session storage, IndexedDB, service workers
+// and caches, e.g. when the user signs out. Open pages keep what they hold
+// in memory until they are reloaded. Session.ClearData clears the data of
+// other sessions, or some kinds of data.
 func (a *Application) ClearBrowsingData() error {
 	needsApp("App.ClearBrowsingData")
-	ch := make(chan error, 1)
-	onMain(func() { backend().App().ClearBrowsingData(func(err error) { deliver(ch, err) }) })
-	return await(ch)
+	return nativeCall(func(done func(nativeResult)) {
+		backend().App().ClearBrowsingData(nil, platform.SiteDataAll, func(err error) { done(nativeResult{err: err}) })
+	}).err
 }
 
 // Dock controls the application's Dock icon (macOS). Its methods do
-// nothing on other platforms.
+// nothing on other platforms, but SetBadge.
 type Dock struct {
 	mu   sync.Mutex
 	menu *Menu
@@ -529,9 +751,14 @@ func (d *Dock) Menu() *Menu {
 	return d.menu
 }
 
-// SetBadge shows text on the Dock icon; "" clears it.
+// SetBadge shows text on the Dock icon; "" clears it. Windows shows it on
+// the taskbar buttons of the app's windows, a number past 99 as 99+, and
+// Linux on the launcher entry where the dock supports it.
 func (d *Dock) SetBadge(text string) {
 	needsApp("App.Dock.SetBadge")
+	if text != "" {
+		linkBadges()
+	}
 	onMain(func() { backend().App().SetBadge(text) })
 }
 
@@ -554,7 +781,8 @@ func (d *Dock) CancelBounce(id int) {
 	onMain(func() { backend().App().CancelBounce(id) })
 }
 
-// SetIcon replaces the Dock icon with a PNG image.
+// SetIcon replaces the Dock icon with a PNG image, which it keeps while
+// the activation policy changes; nil restores the app's own icon.
 func (d *Dock) SetIcon(png []byte) error {
 	needsApp("App.Dock.SetIcon")
 	return onMainValue(func() error { return backend().App().SetDockIcon(png) })
@@ -569,14 +797,31 @@ func (d *Dock) Show() { App.SetActivationPolicy(ActivationPolicyRegular) }
 // appHandler receives application events from the backend.
 type appHandler struct{}
 
-func (appHandler) Ready()              { App.handleReady() }
-func (appHandler) Dispatch()           { loop.drain() }
-func (appHandler) QuitRequested() bool { return App.prepareQuit() }
-func (appHandler) Terminating()        { App.finish() }
+func (appHandler) Ready()    { App.handleReady() }
+func (appHandler) Dispatch() { loop.drain() }
+func (appHandler) QuitRequested() bool {
+	if App.stopping {
+		// The loop goes on although asked to stop: ask again.
+		return true
+	}
+	if !App.prepareQuit() {
+		return false
+	}
+	// The backend stops its loop itself.
+	App.loopStopping()
+	return true
+}
+func (appHandler) Terminating() {
+	App.endSession()
+	App.finish()
+}
 func (appHandler) Activated(visible bool) {
 	fire1(&App.onActivate, visible)
 }
-func (appHandler) DidBecomeActive() { fire(&App.onDidBecomeActive) }
+func (appHandler) DidBecomeActive() {
+	backgroundShow = false
+	fire(&App.onDidBecomeActive)
+}
 func (appHandler) DidResignActive() { fire(&App.onDidResignActive) }
 func (appHandler) OpenURLs(urls []string) {
 	for _, u := range urls {
@@ -588,9 +833,29 @@ func (appHandler) OpenFiles(paths []string) {
 		fire1(&App.onOpenFile, p)
 	}
 }
-func (appHandler) MenuItemClicked(id int)        { menuItemClicked(id, FocusedWindow()) }
-func (appHandler) ThemeChanged()                 { updateBackgrounds(); contentThemeChanged(); Theme.changed() }
-func (appHandler) DisplaysChanged()              { Screen.changed() }
-func (appHandler) PowerEvent(event string)       { Power.event(event) }
+func (appHandler) MenuItemClicked(id int) { menuItemClicked(id, FocusedWindow()) }
+func (appHandler) ThemeChanged() {
+	updateBackgrounds()
+	contentThemeChanged()
+	Theme.changed()
+	// Pages hear the accent and the settings of accessibility, which the
+	// media queries do not tell them.
+	sendPreferences()
+}
+func (appHandler) MemoryWarning()   { fire(&App.onMemoryWarning) }
+func (appHandler) DisplaysChanged() { Screen.changed() }
+func (appHandler) LocaleChanged()   { App.localeChangedFromSystem() }
+func (appHandler) PowerEvent(event string) {
+	switch event {
+	case "suspend":
+		App.writeState()
+	case "resume":
+		forgetKeptState()
+	}
+	Power.event(event)
+}
 func (appHandler) HotkeyPressed(id int)          { GlobalShortcut.pressed(id) }
 func (appHandler) NotificationClicked(id string) { notificationClicked(id) }
+
+func (appHandler) NetworkChanged(s platform.NetworkStatus) { Network.changed(networkStatus(s)) }
+func (appHandler) HotkeyBound(id int, keys string)         { GlobalShortcut.bound(id, keys) }

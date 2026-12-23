@@ -1,13 +1,16 @@
-//go:build linux && (amd64 || arm64)
+//go:build (linux && !android && (amd64 || arm64 || loong64)) || js || android
 
-// Package gl draws scenes with OpenGL 3.3 or OpenGL ES 3.0 into the
-// framebuffer bound when Render is called: the one GTK's GtkGLArea binds
-// while it emits its render signal. Every op of a scene is an instanced
+// Package gl draws scenes with OpenGL 3.3, OpenGL ES 3.0 or WebGL 2 into
+// the framebuffer bound when Render is called: a canvas's (package web),
+// an Android window's surface, or, in tests on Linux, an offscreen
+// framebuffer (Offscreen). Every op of a scene is an instanced
 // quad drawn by one shader (shader.glsl, compiled when the renderer
 // starts), from the instances package gpu builds; clips are scissor
 // rectangles, with the innermost rounded clip computed in the shader, as
-// in packages d3d11 and metal. GL functions come from libepoxy, which GTK
-// resolves its own through, called with purego (no cgo).
+// in packages d3d11 and metal. GL functions come from libepoxy on Linux,
+// called with purego (no cgo), from EGL and GLES on Android, and
+// from the current WebGL 2 context in browsers (load_js.go), through
+// syscall/js.
 package gl
 
 import (
@@ -16,10 +19,8 @@ import (
 	"image"
 	"os"
 	"strings"
-	"sync"
 	"unsafe"
-
-	"github.com/ebitengine/purego"
+	"weak"
 
 	"github.com/egoist/mygo/internal/gpu"
 	"github.com/egoist/mygo/internal/scene"
@@ -27,6 +28,9 @@ import (
 
 //go:embed shader.glsl
 var shaderSource string
+
+//go:embed classes.glsl
+var classSource string
 
 // effectSource is the head and the tail of an effect's fragment shader,
 // around the line "// effect" (see EffectSource).
@@ -48,14 +52,18 @@ const (
 	glTriangleStrip      = 0x0005
 	glBlend              = 0x0BE2
 	glScissorTest        = 0x0C11
+	glZero               = 0
 	glOne                = 1
 	glOneMinusSrcAlpha   = 0x0303
 	glOneMinusSrc1Color  = 0x88FA
 	glOneMinusSrc1Alpha  = 0x88FB
 	glColorBufferBit     = 0x4000
 	glArrayBuffer        = 0x8892
+	glUniformBuffer      = 0x8A11
+	glInvalidIndex       = 0xFFFFFFFF
 	glStreamDraw         = 0x88E0
 	glFloat              = 0x1406
+	glRGBA32F            = 0x8814
 	glUnsignedByte       = 0x1401
 	glTexture2D          = 0x0DE1
 	glTexture0           = 0x84C0
@@ -67,6 +75,8 @@ const (
 	glClampToEdge        = 0x812F
 	glR8                 = 0x8229
 	glRed                = 0x1903
+	glRG8                = 0x822B
+	glRG                 = 0x8227
 	glRGBA8              = 0x8058
 	glRGBA               = 0x1908
 	glUnpackAlignment    = 0x0CF5
@@ -90,198 +100,24 @@ const (
 	glNoError            = 0
 )
 
-// The functions of libepoxy and GL this package calls.
-var (
-	loadOnce sync.Once
-	errLoad  error
-
-	epoxyGLVersion    func() int32
-	epoxyIsDesktopGL  func() bool
-	epoxyHasExtension func(name string) bool
-	currentGDKContext func() uintptr // gdk_gl_context_get_current, when GDK is loaded
-
-	glGetString             func(name uint32) uintptr
-	glGetError              func() uint32
-	glGetIntegerv           func(name uint32, data *int32)
-	glCreateShader          func(typ uint32) uint32
-	glShaderSource          func(shader uint32, count int32, sources **byte, lengths *int32)
-	glCompileShader         func(shader uint32)
-	glGetShaderiv           func(shader, name uint32, out *int32)
-	glGetShaderInfoLog      func(shader uint32, size int32, length *int32, log *byte)
-	glDeleteShader          func(shader uint32)
-	glCreateProgram         func() uint32
-	glAttachShader          func(program, shader uint32)
-	glLinkProgram           func(program uint32)
-	glGetProgramiv          func(program, name uint32, out *int32)
-	glGetProgramInfoLog     func(program uint32, size int32, length *int32, log *byte)
-	glUseProgram            func(program uint32)
-	glDeleteProgram         func(program uint32)
-	glGetUniformLocation    func(program uint32, name string) int32
-	glUniform1i             func(location, v int32)
-	glUniform2f             func(location int32, x, y float32)
-	glUniform1f             func(location int32, v float32)
-	glUniform2i             func(location, x, y int32)
-	glCopyTexSubImage2D     func(target uint32, level, xoff, yoff, x, y, w, h int32)
-	glGenVertexArrays       func(n int32, out *uint32)
-	glBindVertexArray       func(array uint32)
-	glDeleteVertexArrays    func(n int32, arrays *uint32)
-	glGenBuffers            func(n int32, out *uint32)
-	glBindBuffer            func(target, buffer uint32)
-	glBufferData            func(target uint32, size int, data unsafe.Pointer, usage uint32)
-	glDeleteBuffers         func(n int32, buffers *uint32)
-	glEnableVertexAttrib    func(index uint32)
-	glVertexAttribPointer   func(index uint32, size int32, typ uint32, normalized bool, stride int32, offset uintptr)
-	glVertexAttribDivisor   func(index, divisor uint32)
-	glGenTextures           func(n int32, out *uint32)
-	glBindTexture           func(target, texture uint32)
-	glActiveTexture         func(unit uint32)
-	glTexImage2D            func(target uint32, level, internalFormat, w, h, border int32, format, typ uint32, pix unsafe.Pointer)
-	glTexSubImage2D         func(target uint32, level, x, y, w, h int32, format, typ uint32, pix unsafe.Pointer)
-	glTexParameteri         func(target, name uint32, v int32)
-	glDeleteTextures        func(n int32, textures *uint32)
-	glPixelStorei           func(name uint32, v int32)
-	glViewport              func(x, y, w, h int32)
-	glScissor               func(x, y, w, h int32)
-	glEnable                func(cap uint32)
-	glDisable               func(cap uint32)
-	glBlendFunc             func(src, dst uint32)
-	glBlendFuncSeparate     func(srcRGB, dstRGB, srcAlpha, dstAlpha uint32)
-	glClearColor            func(r, g, b, a float32)
-	glClear                 func(mask uint32)
-	glDrawArraysInstanced   func(mode uint32, first, count, instances int32)
-	glReadPixels            func(x, y, w, h int32, format, typ uint32, pix unsafe.Pointer)
-	glGenFramebuffers       func(n int32, out *uint32)
-	glBindFramebuffer       func(target, fb uint32)
-	glFramebufferTexture2D  func(target, attachment, texTarget, texture uint32, level int32)
-	glCheckFramebufferState func(target uint32) uint32
-	glDeleteFramebuffers    func(n int32, fbs *uint32)
-	glBlitFramebuffer       func(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1 int32, mask, filter uint32)
-)
-
-func load() error {
-	loadOnce.Do(func() {
-		lib, err := purego.Dlopen("libepoxy.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
-		if err != nil {
-			errLoad = fmt.Errorf("gl: cannot load libepoxy: %w", err)
-			return
-		}
-		var missing []string
-		fn := func(f any, name string) {
-			sym, err := purego.Dlsym(lib, name)
-			if err != nil || sym == 0 {
-				missing = append(missing, name)
-				return
-			}
-			purego.RegisterFunc(f, sym)
-		}
-		// libepoxy exports a pointer for each GL function, to a stub that
-		// finds the function of the current context when first called.
-		gl := func(f any, name string) {
-			sym, err := purego.Dlsym(lib, "epoxy_"+name)
-			if err != nil || sym == 0 {
-				missing = append(missing, name)
-				return
-			}
-			purego.RegisterFunc(f, **(**uintptr)(unsafe.Pointer(&sym)))
-		}
-		fn(&epoxyGLVersion, "epoxy_gl_version")
-		fn(&epoxyIsDesktopGL, "epoxy_is_desktop_gl")
-		fn(&epoxyHasExtension, "epoxy_has_gl_extension")
-		gl(&glGetString, "glGetString")
-		gl(&glGetError, "glGetError")
-		gl(&glGetIntegerv, "glGetIntegerv")
-		gl(&glCreateShader, "glCreateShader")
-		gl(&glShaderSource, "glShaderSource")
-		gl(&glCompileShader, "glCompileShader")
-		gl(&glGetShaderiv, "glGetShaderiv")
-		gl(&glGetShaderInfoLog, "glGetShaderInfoLog")
-		gl(&glDeleteShader, "glDeleteShader")
-		gl(&glCreateProgram, "glCreateProgram")
-		gl(&glAttachShader, "glAttachShader")
-		gl(&glLinkProgram, "glLinkProgram")
-		gl(&glGetProgramiv, "glGetProgramiv")
-		gl(&glGetProgramInfoLog, "glGetProgramInfoLog")
-		gl(&glUseProgram, "glUseProgram")
-		gl(&glDeleteProgram, "glDeleteProgram")
-		gl(&glGetUniformLocation, "glGetUniformLocation")
-		gl(&glUniform1i, "glUniform1i")
-		gl(&glUniform2f, "glUniform2f")
-		gl(&glUniform1f, "glUniform1f")
-		gl(&glUniform2i, "glUniform2i")
-		gl(&glCopyTexSubImage2D, "glCopyTexSubImage2D")
-		gl(&glGenVertexArrays, "glGenVertexArrays")
-		gl(&glBindVertexArray, "glBindVertexArray")
-		gl(&glDeleteVertexArrays, "glDeleteVertexArrays")
-		gl(&glGenBuffers, "glGenBuffers")
-		gl(&glBindBuffer, "glBindBuffer")
-		gl(&glBufferData, "glBufferData")
-		gl(&glDeleteBuffers, "glDeleteBuffers")
-		gl(&glEnableVertexAttrib, "glEnableVertexAttribArray")
-		gl(&glVertexAttribPointer, "glVertexAttribPointer")
-		gl(&glVertexAttribDivisor, "glVertexAttribDivisor")
-		gl(&glGenTextures, "glGenTextures")
-		gl(&glBindTexture, "glBindTexture")
-		gl(&glActiveTexture, "glActiveTexture")
-		gl(&glTexImage2D, "glTexImage2D")
-		gl(&glTexSubImage2D, "glTexSubImage2D")
-		gl(&glTexParameteri, "glTexParameteri")
-		gl(&glDeleteTextures, "glDeleteTextures")
-		gl(&glPixelStorei, "glPixelStorei")
-		gl(&glViewport, "glViewport")
-		gl(&glScissor, "glScissor")
-		gl(&glEnable, "glEnable")
-		gl(&glDisable, "glDisable")
-		gl(&glBlendFunc, "glBlendFunc")
-		gl(&glBlendFuncSeparate, "glBlendFuncSeparate")
-		gl(&glClearColor, "glClearColor")
-		gl(&glClear, "glClear")
-		gl(&glDrawArraysInstanced, "glDrawArraysInstanced")
-		gl(&glReadPixels, "glReadPixels")
-		gl(&glGenFramebuffers, "glGenFramebuffers")
-		gl(&glBindFramebuffer, "glBindFramebuffer")
-		gl(&glFramebufferTexture2D, "glFramebufferTexture2D")
-		gl(&glCheckFramebufferState, "glCheckFramebufferStatus")
-		gl(&glDeleteFramebuffers, "glDeleteFramebuffers")
-		gl(&glBlitFramebuffer, "glBlitFramebuffer")
-		if len(missing) > 0 {
-			errLoad = fmt.Errorf("gl: libepoxy lacks %s", strings.Join(missing, ", "))
-			return
-		}
-		// GDK is loaded in apps, where its context tells when GTK
-		// realized the area again; tests make contexts of their own.
-		if sym, err := purego.Dlsym(purego.RTLD_DEFAULT, "gdk_gl_context_get_current"); err == nil && sym != 0 {
-			purego.RegisterFunc(&currentGDKContext, sym)
-		}
-	})
-	return errLoad
-}
-
-func currentContext() uintptr {
-	if currentGDKContext == nil {
-		return 0
-	}
-	return currentGDKContext()
-}
-
-func goString(p uintptr) string {
-	if p == 0 {
-		return ""
-	}
-	var b []byte
-	for i := uintptr(0); ; i++ {
-		c := *(*byte)(unsafe.Add(*(*unsafe.Pointer)(unsafe.Pointer(&p)), i))
-		if c == 0 {
-			return string(b)
-		}
-		b = append(b, c)
-	}
-}
-
 type texture struct {
-	tex       uint32
+	tex uint32
+	// chroma is the texture of the chroma of a frame of video in NV12,
+	// whose luma tex is (scene.SurfaceNV12), or 0.
+	chroma    uint32
 	w, h      int
 	gen, ver  uint64
 	lastFrame uint64
+}
+
+// canvasTexture is the texture a canvas (scene.NewCanvas) is drawn into,
+// through its framebuffer, and what drawing it keeps, for as long as the
+// canvas lives. Its rows go up, as GL's: images showing it flip it.
+type canvasTexture struct {
+	texture
+	fb     uint32
+	b      gpu.Builder
+	canvas weak.Pointer[scene.Image]
 }
 
 // Renderer draws scenes into the framebuffer bound when Render is called,
@@ -292,16 +128,26 @@ type Renderer struct {
 	es      bool
 	// dual tells that the context blends with a second color from the
 	// shader (OpenGL 3.3, or GLES with EXT_blend_func_extended).
-	dual     bool
-	maxSize  int
-	program  uint32
-	vao, buf uint32
-	uSize    int32
-	mask     texture
-	color    texture
-	empty    uint32 // a texture to bind where there is none
-	images   map[uint64]*texture
-	frame    uint64
+	dual bool
+	// software tells that the context draws on the CPU (Software).
+	software     bool
+	maxSize      int
+	program      uint32
+	vao, buf     uint32
+	uSize        int32
+	sizeW, sizeH int
+	mask         texture
+	color        texture
+	empty        uint32 // a texture to bind where there is none
+	images       map[uint64]*texture
+	frame        uint64
+	// canvases are the textures canvases are drawn into, and canvasTex
+	// the names of those textures.
+	canvases  map[uint64]*canvasTexture
+	canvasTex map[uint32]bool
+	// atlases are the atlases of the frame being drawn, which mask and
+	// color hold: a canvas's scene may draw from its own (scene.Scene.Own).
+	atlases [2]*scene.Atlas
 
 	// The passes computing the backdrops of effects: down and blur are
 	// their programs, with their uniforms' locations, drawn with passVAO;
@@ -312,27 +158,110 @@ type Renderer struct {
 	grab       texture
 	backdrop   [2]texture
 	backdropFB [2]uint32
-	// header is what the shaders start with; effects are the programs of
-	// the effects drawn, made as first drawn.
-	header  string
-	effects map[*scene.Effect]*effectProgram
+	// header is what shaders using dual-source blending start with, and
+	// headerPlain is for single-source specialized shaders; classes holds
+	// the specialized programs for non-general batch classes (compiled on
+	// first use), opaque the solid shader for opaque cores, and effects the
+	// programs of the effects drawn, made as first drawn.
+	header      string
+	headerPlain string
+	classes     [1 << gpu.NumClasses]*classProgram
+	opaque      *classProgram
+	blit        *classProgram
+	blitClip    *classProgram
+	xfImage     *classProgram
+	effects     map[*scene.Effect]*effectProgram
+	// ubo holds the uniforms of the shader being drawn (package ui/shader),
+	// laid out in shaderBytes, which binding point 0 reads.
+	ubo         uint32
+	shaderBytes []byte
+	// stops is the texture of the stops of gradients (uStops), stopsTex
+	// the scene drawn's, 0 for none; blurred are the textures of the images
+	// the frame draws blurred, the first used of them, and blurTmp the
+	// textures their passes go through.
+	stops    texture
+	stopsTex uint32
+	blurred  []target
+	used     int
+	blurTmp  [2]target
 
 	b gpu.Builder
+
+	// Partial has frames draw only what changed since the last one, into
+	// a framebuffer that keeps what was drawn (between reallocations,
+	// which Invalidate tells): diff finds what changed, and
+	// pipelines what the ops draw with; held tells that the framebuffer
+	// holds the last frame drawn. redrew is how much of it was drawn, for
+	// FrameInfo.
+	Partial bool
+	// Unchanged has a frame the same as the last one drawn draw nothing,
+	// where frames otherwise draw whole: the framebuffer, an EGL window
+	// surface's on Android, keeps showing the last frame until the next
+	// swap, though its buffers keep nothing for a frame drawn in part.
+	// Drew tells whether to swap.
+	Unchanged bool
+	diff      scene.Differ
+	pipelines gpu.Pipelines
+	held      bool
+	redrew    redrawn
+	part      gpu.Part
 }
+
+// redrawn is how much of a frame was drawn.
+type redrawn int8
+
+const (
+	redrewWhole redrawn = iota
+	redrewPart
+	redrewNothing
+)
+
+// noPartial draws every frame whole, for measurements that compare.
+var noPartial = os.Getenv("MYGO_PARTIAL") == "0"
+
+// Invalidate tells that the framebuffer no longer holds the last frame
+// drawn, as when its buffers were made anew, at the same size too: the
+// next frame draws whole.
+func (r *Renderer) Invalidate() { r.held = false }
 
 // effectProgram is the program of an effect and the location of its
 // uSize, or why it has none.
 type effectProgram struct {
 	program uint32
 	uSize   int32
-	err     error
+	w, h    int
+	// flipRows is the location of a shader's uShaderFlipRows, which tells
+	// it the canvases among its images, whose rows go up.
+	flipRows int32
+	err      error
 }
+
+// classProgram is the specialized program of a set of batch classes (or of
+// opaque fill cores), with program 0 when compiling it failed.
+type classProgram struct {
+	program uint32
+	uSize   int32
+	w, h    int
+	dual    bool
+}
+
+// blendState is the GL blending state active for a batch.
+type blendState uint8
+
+const (
+	blendUnset blendState = iota
+	blendNone
+	blendOver
+	blendOverDual
+	blendHole
+	blendHoleDual
+)
 
 // passProgram is the program of a pass computing backdrops and its
 // uniforms' locations.
 type passProgram struct {
-	program                                     uint32
-	origin, limit, shift, dir, down, rad, sigma int32
+	program                                           uint32
+	origin, limit, shift, dir, down, rad, sigma, mode int32
 }
 
 // New returns a renderer for the current GL context.
@@ -341,6 +270,10 @@ func New() (*Renderer, error) {
 		return nil, err
 	}
 	r := &Renderer{images: map[uint64]*texture{}, context: currentContext()}
+	r.b.Classes, r.b.Opaque = true, true
+	// Quads reach a pixel out of their shapes, glyphs half a pixel more, as
+	// they draw at whole pixels.
+	r.diff.Reach = 2
 	if err := r.init(); err != nil {
 		r.Release()
 		return nil, err
@@ -350,24 +283,32 @@ func New() (*Renderer, error) {
 
 // init creates the program, buffers and textures in the current context.
 func (r *Renderer) init() error {
-	version := epoxyGLVersion()
-	r.es = !epoxyIsDesktopGL()
+	if !hasContext() {
+		// OpenGL tells no version without a context, and libepoxy may
+		// abort asking for one.
+		return errNoContext
+	}
+	version, es := contextVersion()
+	r.es = es
 	if r.es && version < 30 || !r.es && version < 33 {
-		return fmt.Errorf("gl: OpenGL %d.%d is too old (%s)", version/10, version%10, goString(glGetString(glVersion)))
+		return fmt.Errorf("gl: OpenGL %d.%d is too old (%s)", version/10, version%10, versionString())
 	}
 	var size int32
 	glGetIntegerv(glMaxTextureSize, &size)
 	r.maxSize = int(size)
-	r.dual = !r.es || epoxyHasExtension("GL_EXT_blend_func_extended")
+	r.dual = !r.es || hasExtension("GL_EXT_blend_func_extended")
+	r.software = softwareRenderer(rendererString())
 	header := "#version 330 core\n#define DUAL\n"
+	headerPlain := "#version 330 core\n"
 	if r.es {
+		headerPlain = "#version 300 es\nprecision highp float;\nprecision highp int;\n"
 		header = "#version 300 es\n"
 		if r.dual {
 			header += "#extension GL_EXT_blend_func_extended : require\n#define DUAL\n"
 		}
 		header += "precision highp float;\nprecision highp int;\n"
 	}
-	r.header = header
+	r.header, r.headerPlain = header, headerPlain
 	vs, err := compile(glVertexShader, header+"#define VERTEX\n"+shaderSource)
 	if err != nil {
 		return err
@@ -384,13 +325,16 @@ func (r *Renderer) init() error {
 	glLinkProgram(r.program)
 	var ok int32
 	if glGetProgramiv(r.program, glLinkStatus, &ok); ok == 0 {
-		return fmt.Errorf("gl: cannot link the shader: %s", infoLog(r.program, glGetProgramiv, glGetProgramInfoLog))
+		return fmt.Errorf("gl: cannot link the shader: %s", programLog(r.program))
 	}
 	glUseProgram(r.program)
 	r.uSize = glGetUniformLocation(r.program, "uSize")
 	glUniform1i(glGetUniformLocation(r.program, "uMask"), 0)
 	glUniform1i(glGetUniformLocation(r.program, "uColor"), 1)
 	glUniform1i(glGetUniformLocation(r.program, "uImage"), 2)
+	glUniform1i(glGetUniformLocation(r.program, "uClipMask"), 4)
+	glUniform1i(glGetUniformLocation(r.program, "uStops"), stopsUnit)
+	glUniform1i(glGetUniformLocation(r.program, "uChroma"), chromaUnit)
 	glUseProgram(0)
 	if r.down, err = passLink(header, "DOWN"); err != nil {
 		return err
@@ -400,7 +344,7 @@ func (r *Renderer) init() error {
 	}
 	glGenVertexArrays(1, &r.passVAO)
 
-	// The instance buffer feeds eleven float4 attributes per instance;
+	// The instance buffer feeds fourteen float4 attributes per instance;
 	// draws point them at their batch's instances.
 	glGenVertexArrays(1, &r.vao)
 	glGenBuffers(1, &r.buf)
@@ -440,8 +384,58 @@ func (r *Renderer) effectProgram(e *scene.Effect) *effectProgram {
 	}
 	glUseProgram(p.program)
 	p.uSize = glGetUniformLocation(p.program, "uSize")
+	glUniform1i(glGetUniformLocation(p.program, "uMask"), 0)
 	glUniform1i(glGetUniformLocation(p.program, "uBackdrop"), 3)
+	glUniform1i(glGetUniformLocation(p.program, "uClipMask"), 4)
+	if e.Shader != nil {
+		// A shader's uniforms come from binding point 0, its images from
+		// units 5 to 8.
+		if i := glGetUniformBlockIndex(p.program, "ShaderUniforms"); i != glInvalidIndex {
+			glUniformBlockBinding(p.program, i, 0)
+		}
+		for i := range 4 {
+			if l := glGetUniformLocation(p.program, fmt.Sprintf("T%d", i)); l >= 0 {
+				glUniform1i(l, int32(5+i))
+			}
+		}
+		p.flipRows = glGetUniformLocation(p.program, "uShaderFlipRows")
+	}
 	return p
+}
+
+// bindShader binds what the shader of batch b reads: its uniforms, laid
+// out as its effect says, at binding point 0, and its images to units 5
+// to 8. Unit 2 is active after.
+func (r *Renderer) bindShader(b gpu.Batch) {
+	r.shaderBytes = b.Effect.Shader.Pack(r.shaderBytes, b.Uniforms)
+	if n := len(r.shaderBytes); n > 0 {
+		if r.ubo == 0 {
+			glGenBuffers(1, &r.ubo)
+		}
+		glBindBuffer(glUniformBuffer, r.ubo)
+		glBufferData(glUniformBuffer, n, unsafe.Pointer(&r.shaderBytes[0]), glStreamDraw)
+		glBindBufferBase(glUniformBuffer, 0, r.ubo)
+	}
+	// A canvas's rows go up, as GL's framebuffers draw them: the shader
+	// flips the rows of those it reads.
+	var flip [4]int32
+	for i, t := range b.Textures {
+		glActiveTexture(glTexture0 + 5 + uint32(i))
+		if i == gpu.BackdropImage && b.Backdrop != 0 {
+			// A shader reading its backdrop reads it as this image, its
+			// rows going down.
+			glBindTexture(glTexture2D, r.backdrop[0].tex)
+			continue
+		}
+		glBindTexture(glTexture2D, or(uint32(t), r.empty))
+		if img := b.Shader.Images[i]; t != 0 && img != nil && r.canvasTex[uint32(t)] {
+			flip[i] = int32(img.H)
+		}
+	}
+	glActiveTexture(glTexture0 + 2)
+	if p := r.effects[b.Effect]; p != nil && p.flipRows >= 0 {
+		glUniform4i(p.flipRows, flip[0], flip[1], flip[2], flip[3])
+	}
 }
 
 // link compiles a vertex and a fragment shader and links them.
@@ -462,7 +456,7 @@ func link(vertex, fragment string) (uint32, error) {
 	glLinkProgram(program)
 	var ok int32
 	if glGetProgramiv(program, glLinkStatus, &ok); ok == 0 {
-		err := fmt.Errorf("gl: cannot link the shader: %s", infoLog(program, glGetProgramiv, glGetProgramInfoLog))
+		err := fmt.Errorf("gl: cannot link the shader: %s", programLog(program))
 		glDeleteProgram(program)
 		return 0, err
 	}
@@ -488,7 +482,7 @@ func passLink(header, name string) (passProgram, error) {
 	glLinkProgram(p.program)
 	var ok int32
 	if glGetProgramiv(p.program, glLinkStatus, &ok); ok == 0 {
-		err := fmt.Errorf("gl: cannot link the %s pass: %s", name, infoLog(p.program, glGetProgramiv, glGetProgramInfoLog))
+		err := fmt.Errorf("gl: cannot link the %s pass: %s", name, programLog(p.program))
 		glDeleteProgram(p.program)
 		return passProgram{}, err
 	}
@@ -501,6 +495,7 @@ func passLink(header, name string) (passProgram, error) {
 	p.down = glGetUniformLocation(p.program, "uDown")
 	p.rad = glGetUniformLocation(p.program, "uRadius")
 	p.sigma = glGetUniformLocation(p.program, "uSigma")
+	p.mode = glGetUniformLocation(p.program, "uMode")
 	glUseProgram(0)
 	return p, nil
 }
@@ -510,28 +505,15 @@ const attributes = gpu.InstanceSize / 16
 
 func compile(kind uint32, src string) (uint32, error) {
 	s := glCreateShader(kind)
-	b := append([]byte(src), 0)
-	p := &b[0]
-	glShaderSource(s, 1, &p, nil)
+	setShaderSource(s, src)
 	glCompileShader(s)
 	var ok int32
 	if glGetShaderiv(s, glCompileStatus, &ok); ok == 0 {
-		log := infoLog(s, glGetShaderiv, glGetShaderInfoLog)
+		log := shaderLog(s)
 		glDeleteShader(s)
 		return 0, fmt.Errorf("gl: cannot compile the shader: %s", log)
 	}
 	return s, nil
-}
-
-func infoLog(obj uint32, get func(uint32, uint32, *int32), read func(uint32, int32, *int32, *byte)) string {
-	var n int32
-	get(obj, glInfoLogLength, &n)
-	if n <= 1 {
-		return "no log"
-	}
-	buf := make([]byte, n)
-	read(obj, n, nil, &buf[0])
-	return strings.TrimSpace(string(buf[:n-1]))
 }
 
 func newTexture(internal int32, format uint32, w, h int, pix []byte, stride int) uint32 {
@@ -555,8 +537,11 @@ func newTexture(internal int32, format uint32, w, h int, pix []byte, stride int)
 // unpack sets the layout of the pixels uploads read: rows of stride bytes.
 func unpack(stride int, internal int32) {
 	bpp := 4
-	if internal == glR8 {
+	switch internal {
+	case glR8:
 		bpp = 1
+	case glRG8:
+		bpp = 2
 	}
 	glPixelStorei(glUnpackAlignment, 1)
 	glPixelStorei(glUnpackRowLength, int32(stride/bpp))
@@ -600,22 +585,128 @@ func (r *Renderer) syncAtlas(t *texture, a *scene.Atlas, internal int32, format 
 }
 
 func (r *Renderer) imageTexture(img *scene.Image) uintptr {
-	if img.W > r.maxSize || img.H > r.maxSize {
+	if img.Scene != nil {
+		// A canvas, drawn before the scene showing it.
+		if c := r.canvases[img.ID()]; c != nil {
+			return uintptr(c.tex)
+		}
 		return 0
 	}
+	s := img.Surface
+	planes, native := s != nil && s.Format == scene.SurfaceNV12 && s.Planes[1].Pix != nil, s != nil && s.Native != 0
+	if (planes || native) && (img.W > r.maxSize || img.H > r.maxSize) {
+		return 0 // a frame of video larger than textures can be
+	} else if planes {
+		return r.planesTexture(img, s)
+	} else if native {
+		return r.elementTexture(img, s)
+	}
 	t := r.images[img.ID()]
+	if t != nil && t.chroma != 0 {
+		// It showed a frame of video in planes, and no longer does.
+		glDeleteTextures(1, &t.tex)
+		glDeleteTextures(1, &t.chroma)
+		delete(r.images, img.ID())
+		t = nil
+	}
+	// An image larger than textures can be goes to a smaller one.
+	w, h := gpu.TextureSize(img.W, img.H, r.maxSize)
 	if t == nil {
-		t = &texture{tex: newTexture(glRGBA8, glRGBA, img.W, img.H, img.Pix, img.W*4), w: img.W, h: img.H, ver: img.Version()}
+		pix := gpu.TexturePixels(img, w, h)
+		if pix == nil {
+			return 0
+		}
+		t = &texture{tex: newTexture(glRGBA8, glRGBA, w, h, pix, w*4), w: w, h: h, ver: img.Version()}
+		r.images[img.ID()] = t
+		img.Uploaded()
+	} else if t.w != w || t.h != h {
+		if pix := gpu.TexturePixels(img, w, h); pix != nil {
+			glDeleteTextures(1, &t.tex)
+			t.tex = newTexture(glRGBA8, glRGBA, w, h, pix, w*4)
+			t.w, t.h, t.ver = w, h, img.Version()
+			img.Uploaded()
+		}
+	} else if t.ver != img.Version() {
+		if pix := gpu.TexturePixels(img, w, h); pix != nil {
+			glBindTexture(glTexture2D, t.tex)
+			unpack(w*4, glRGBA8)
+			glTexSubImage2D(glTexture2D, 0, 0, 0, int32(w), int32(h), glRGBA, glUnsignedByte, unsafe.Pointer(&pix[0]))
+			unpackReset()
+			t.ver = img.Version()
+			img.Uploaded()
+		}
+	}
+	t.lastFrame = r.frame
+	return uintptr(t.tex)
+}
+
+// planesTexture uploads the planes of a frame of video in NV12, the luma
+// into the texture it returns and the chroma into the one chromaTexture
+// returns, which the shader converts as it samples them: half the bytes
+// RGBA takes, and no conversion on the CPU.
+func (r *Renderer) planesTexture(img *scene.Image, s *scene.Surface) uintptr {
+	cw, ch := (img.W+1)/2, (img.H+1)/2
+	t := r.images[img.ID()]
+	if t != nil && (t.chroma == 0 || t.w != img.W || t.h != img.H) {
+		glDeleteTextures(1, &t.tex)
+		if t.chroma != 0 {
+			glDeleteTextures(1, &t.chroma)
+		}
+		t = nil
+	}
+	if t == nil {
+		t = &texture{w: img.W, h: img.H, ver: img.Version()}
+		t.tex = newTexture(glR8, glRed, img.W, img.H, s.Planes[0].Pix, s.Planes[0].Stride)
+		t.chroma = newTexture(glRG8, glRG, cw, ch, s.Planes[1].Pix, s.Planes[1].Stride)
 		r.images[img.ID()] = t
 	} else if t.ver != img.Version() {
 		glBindTexture(glTexture2D, t.tex)
-		unpack(img.W*4, glRGBA8)
-		glTexSubImage2D(glTexture2D, 0, 0, 0, int32(img.W), int32(img.H), glRGBA, glUnsignedByte, unsafe.Pointer(&img.Pix[0]))
+		unpack(s.Planes[0].Stride, glR8)
+		glTexSubImage2D(glTexture2D, 0, 0, 0, int32(img.W), int32(img.H), glRed, glUnsignedByte, unsafe.Pointer(&s.Planes[0].Pix[0]))
+		glBindTexture(glTexture2D, t.chroma)
+		unpack(s.Planes[1].Stride, glRG8)
+		glTexSubImage2D(glTexture2D, 0, 0, 0, int32(cw), int32(ch), glRG, glUnsignedByte, unsafe.Pointer(&s.Planes[1].Pix[0]))
 		unpackReset()
 		t.ver = img.Version()
 	}
 	t.lastFrame = r.frame
 	return uintptr(t.tex)
+}
+
+// elementTexture uploads the frame of video of a browser's video element
+// (the surface's Native) into the texture it returns, GPU to GPU.
+func (r *Renderer) elementTexture(img *scene.Image, s *scene.Surface) uintptr {
+	t := r.images[img.ID()]
+	if t != nil && (t.chroma != 0 || t.w != img.W || t.h != img.H) {
+		glDeleteTextures(1, &t.tex)
+		if t.chroma != 0 {
+			glDeleteTextures(1, &t.chroma)
+		}
+		delete(r.images, img.ID())
+		t = nil
+	}
+	if t == nil {
+		t = &texture{tex: newTexture(glRGBA8, glRGBA, img.W, img.H, nil, 0), w: img.W, h: img.H}
+		r.images[img.ID()] = t
+	}
+	if t.ver != img.Version() {
+		glBindTexture(glTexture2D, t.tex)
+		if !uploadElement(s.Native) {
+			return 0
+		}
+		t.ver = img.Version()
+	}
+	t.lastFrame = r.frame
+	return uintptr(t.tex)
+}
+
+// chromaTexture returns the texture of the chroma of a frame of video in
+// NV12, after imageTexture returned that of its luma, or 0.
+func (r *Renderer) chromaTexture(img *scene.Image) uintptr {
+	if t := r.images[img.ID()]; t != nil {
+		return uintptr(t.chroma)
+	}
+	return 0
 }
 
 // Render draws s into the bound framebuffer, which is s.Width×s.Height
@@ -625,8 +716,8 @@ func (r *Renderer) Render(s *scene.Scene) error {
 		return nil
 	}
 	if c := currentContext(); c != r.context {
-		// GTK realized the area again, with a new context: the old one
-		// took the objects with it.
+		// A new context, as a canvas's lost and restored one: the old
+		// one took the objects with it.
 		r.forget()
 		r.context = c
 		if err := r.init(); err != nil {
@@ -644,6 +735,7 @@ func (r *Renderer) Render(s *scene.Scene) error {
 
 func (r *Renderer) draw(s *scene.Scene) error {
 	r.frame++
+	r.used = 0
 	glActiveTexture(glTexture0)
 	if err := r.syncAtlas(&r.mask, s.MaskAtlas, glR8, glRed); err != nil {
 		return err
@@ -651,10 +743,464 @@ func (r *Renderer) draw(s *scene.Scene) error {
 	if err := r.syncAtlas(&r.color, s.ColorAtlas, glRGBA8, glRGBA); err != nil {
 		return err
 	}
-	r.b.Build(s, r.imageTexture)
-	if err := r.fitBackdrop(); err != nil {
+	r.atlases = [2]*scene.Atlas{s.MaskAtlas, s.ColorAtlas}
+	if err := r.drawCanvases(s); err != nil {
 		return err
 	}
+	if err := r.drawFrame(s); err != nil {
+		return err
+	}
+	if r.frame%120 == 0 {
+		r.sweep()
+	}
+	return nil
+}
+
+// drawFrame draws the frame s into the framebuffer bound, only where it
+// changed since the last frame drawn when it holds that one (Partial).
+func (r *Renderer) drawFrame(s *scene.Scene) error {
+	if !r.Partial && r.Unchanged {
+		return r.drawChanged(s)
+	}
+	if !r.Partial || noPartial {
+		r.redrew = redrewWhole
+		return r.drawScene(s, &r.b)
+	}
+	damage, known := r.diff.Diff(s)
+	known = known && r.held
+	if known && len(damage) == 0 {
+		// The framebuffer holds the frame already.
+		r.redrew = redrewNothing
+		return nil
+	}
+	built, err := r.buildScene(s, &r.b)
+	if err != nil {
+		r.held = false
+		return err
+	}
+	damage = r.pipelines.Damage(&r.b, r.batchKey, &r.diff, damage, known)
+	var part *gpu.Part
+	r.redrew = redrewWhole
+	if known && r.part.Set(damage, s.Width, s.Height, func(d []image.Rectangle) []image.Rectangle { return r.diff.AddBackdrops(s, d) }) {
+		part, r.redrew = &r.part, redrewPart
+		r.b.BoundBatches(r.diff.Bounds())
+	}
+	r.held = false
+	if err := r.drawBuilt(built, &r.b, part); err != nil {
+		return err
+	}
+	r.held = true
+	r.diff.Remember(s)
+	r.pipelines.Remember()
+	return nil
+}
+
+// drawChanged draws s whole unless the framebuffer holds it already
+// (Unchanged).
+func (r *Renderer) drawChanged(s *scene.Scene) error {
+	damage, known := r.diff.Diff(s)
+	if known && r.held && len(damage) == 0 {
+		r.redrew = redrewNothing
+		return nil
+	}
+	r.redrew, r.held = redrewWhole, false
+	if err := r.drawScene(s, &r.b); err != nil {
+		return err
+	}
+	r.held = true
+	r.diff.Remember(s)
+	return nil
+}
+
+// Drew reports whether the last Render drew into the framebuffer, which
+// it leaves as it was for a frame the same as the last one (Unchanged).
+func (r *Renderer) Drew() bool { return r.redrew != redrewNothing }
+
+// classDefines returns the preprocessor definitions for classes.glsl given a
+// normalized bitmask of non-general classes (1 << gpu.Class).
+func classDefines(cl uint32) string {
+	var s strings.Builder
+	fmt.Fprintf(&s, "#define CLASSES %d\n", cl)
+	for _, c := range []struct {
+		name  string
+		class gpu.Class
+	}{{"PLAIN", gpu.ClassPlain}, {"FILL", gpu.ClassFill}, {"SHADOW", gpu.ClassShadow}, {"GLYPH", gpu.ClassGlyph}, {"SUBPIXEL", gpu.ClassSubpixel}, {"IMAGE", gpu.ClassImage}} {
+		fmt.Fprintf(&s, "#define %s %d\n", c.name, cl>>c.class&1)
+	}
+	return s.String()
+}
+
+// normalizeClasses folds ClassPlain into ClassFill when both are present,
+// because the ClassFill shader handles plain fills too.
+func normalizeClasses(cl uint32) uint32 {
+	if cl&(1<<gpu.ClassFill) != 0 {
+		cl &^= 1 << gpu.ClassPlain
+	}
+	return cl
+}
+
+// classProgramFor returns the specialized program for the classes cl,
+// compiling and caching it on first use; its program is 0 on failure.
+func (r *Renderer) classProgramFor(cl uint32) *classProgram {
+	cl = normalizeClasses(cl)
+	if p := r.classes[cl]; p != nil {
+		return p
+	}
+	dual := r.dual && cl&(1<<gpu.ClassSubpixel) != 0
+	header := r.headerPlain
+	if dual {
+		header = r.header
+	}
+	defs := classDefines(cl)
+	p := &classProgram{dual: dual}
+	prog, err := link(header+"#define CLASS_VERTEX\n"+defs+classSource, header+"#define CLASS_FRAGMENT\n"+defs+shaderSource+"\n"+classSource)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gl: class %#x shader: %v\n", cl, err)
+		r.classes[cl] = p
+		return p
+	}
+	p.program = prog
+	glUseProgram(prog)
+	p.uSize = glGetUniformLocation(prog, "uSize")
+	for _, u := range []struct {
+		name string
+		unit int32
+	}{{"uMask", 0}, {"uColor", 1}, {"uImage", 2}, {"uClipMask", 4}, {"uStops", stopsUnit}, {"uChroma", chromaUnit}} {
+		if l := glGetUniformLocation(prog, u.name); l >= 0 {
+			glUniform1i(l, u.unit)
+		}
+	}
+	r.classes[cl] = p
+	return p
+}
+
+// opaqueProgram returns the solid-color program for opaque fill cores,
+// compiling and caching it on first use; its program is 0 on failure.
+func (r *Renderer) opaqueProgram() *classProgram {
+	if r.opaque != nil {
+		return r.opaque
+	}
+	p := &classProgram{}
+	prog, err := link(r.headerPlain+"#define OPAQUE_VERTEX\n"+classSource, r.headerPlain+"#define OPAQUE_FRAGMENT\n"+classSource)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gl: opaque shader: %v\n", err)
+		r.opaque = p
+		return p
+	}
+	p.program = prog
+	p.uSize = glGetUniformLocation(prog, "uSize")
+	r.opaque = p
+	return p
+}
+
+// imageProgram compiles and caches a specialized single-source image shader
+// (BLIT, BLIT_CLIP, or XF_IMAGE) in *slot on first use.
+func (r *Renderer) imageProgram(slot **classProgram, prefix string, withHelpers bool) *classProgram {
+	if *slot != nil {
+		return *slot
+	}
+	p := &classProgram{}
+	vs := r.headerPlain + "#define " + prefix + "_VERTEX\n" + classSource
+	fs := r.headerPlain + "#define " + prefix + "_FRAGMENT\n"
+	if withHelpers {
+		fs += shaderSource + "\n"
+	}
+	fs += classSource
+	prog, err := link(vs, fs)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gl: %s shader: %v\n", strings.ToLower(prefix), err)
+		*slot = p
+		return p
+	}
+	p.program = prog
+	glUseProgram(prog)
+	p.uSize = glGetUniformLocation(prog, "uSize")
+	if l := glGetUniformLocation(prog, "uImage"); l >= 0 {
+		glUniform1i(l, 2)
+	}
+	if l := glGetUniformLocation(prog, "uClipMask"); l >= 0 {
+		glUniform1i(l, 4)
+	}
+	*slot = p
+	return p
+}
+
+type imageFastPath uint8
+
+const (
+	imageNoFastPath imageFastPath = iota
+	imageBlit
+	imageBlitClip
+	imageAffine
+)
+
+// classifyImageBatch reports which specialized image shader draws insts
+// identically to the general shader inside sc, or imageNoFastPath to fall back
+// to the class or general shader.
+func classifyImageBatch(insts []gpu.Instance, sc gpu.Scissor) imageFastPath {
+	if len(insts) == 0 || sc.Empty() {
+		return imageNoFastPath
+	}
+	best := imageBlit
+	allTransformed := true
+	for i := range insts {
+		in := &insts[i]
+		// Only non-pixelated RGBA/grayscale images without perspective.
+		if in.Params[0] != 4 || in.Params[1] > 1.5 || in.Params[2] > 0.5 ||
+			in.Transform2[0] != 0 || in.Transform2[1] != 0 || in.Transform2[2] != 0 {
+			return imageNoFastPath
+		}
+		xf := in.Transform0[3] > 0.5
+		if !xf {
+			allTransformed = false
+		}
+		if in.Params[1] < 0.5 && in.Radii == [4]float32{} && in.Transform1[3] != 2 &&
+			(!xf || (in.Transform0[1] == 0 && in.Transform1[0] == 0 && in.Transform0[0] != 0 && in.Transform1[1] != 0)) &&
+			mappedRectCovers(in, sc) {
+			if best == imageBlit {
+				unclipped := in.Transform1[3] > 2.5 ||
+					(in.Transform1[3] < 0.5 && in.ClipRadii == [4]float32{} && clipCovers(in.Clip, sc))
+				if !unclipped || in.Color != [4]float32{1, 1, 1, 1} || in.Params[3] != 1 {
+					best = imageBlitClip
+				}
+			}
+		} else {
+			best = imageAffine
+		}
+	}
+	if best == imageAffine && !allTransformed {
+		return imageNoFastPath
+	}
+	return best
+}
+
+// mappedRectCovers reports whether an axis-aligned image instance's mapped
+// rectangle covers every pixel box inside sc, so both rectCoverage and
+// localCoverage evaluate to 1 across sc.
+func mappedRectCovers(in *gpu.Instance, sc gpu.Scissor) bool {
+	x0, y0 := in.Rect[0], in.Rect[1]
+	x1, y1 := x0+in.Rect[2], y0+in.Rect[3]
+	if in.Transform0[3] > 0.5 {
+		a, tx := in.Transform0[0], in.Transform0[2]
+		d, ty := in.Transform1[1], in.Transform1[2]
+		x0, x1 = a*x0+tx, a*x1+tx
+		if x0 > x1 {
+			x0, x1 = x1, x0
+		}
+		y0, y1 = d*y0+ty, d*y1+ty
+		if y0 > y1 {
+			y0, y1 = y1, y0
+		}
+	}
+	return x0 <= float32(sc.Left) && y0 <= float32(sc.Top) && x1 >= float32(sc.Right) && y1 >= float32(sc.Bottom)
+}
+
+func clipCovers(c [4]float32, sc gpu.Scissor) bool {
+	return c[0] <= float32(sc.Left) && c[1] <= float32(sc.Top) && c[0]+c[2] >= float32(sc.Right) && c[1]+c[3] >= float32(sc.Bottom)
+}
+
+// batchProgram returns the GL program, its uSize location and cached size, and
+// the blending state for batch bt built by b.
+func (r *Renderer) batchProgram(b *gpu.Builder, bt *gpu.Batch) (prog uint32, uSize int32, pw, ph *int, blend blendState) {
+	if bt.Effect != nil {
+		p := r.effectProgram(bt.Effect)
+		return p.program, p.uSize, &p.w, &p.h, blendFor(false, bt.Hole, r.dual)
+	}
+	if b.Classes && !b.NoClasses && b.GeneralClasses&(1<<gpu.ClassImage) == 0 &&
+		bt.Image != 0 && bt.Chroma == 0 && !bt.Hole && !bt.Opaque && bt.Count > 0 {
+		switch classifyImageBatch(b.Instances[bt.Start:bt.Start+bt.Count], bt.Scissor) {
+		case imageBlit:
+			if p := r.imageProgram(&r.blit, "BLIT", false); p.program != 0 {
+				return p.program, p.uSize, &p.w, &p.h, blendOver
+			}
+		case imageBlitClip:
+			if p := r.imageProgram(&r.blitClip, "BLIT_CLIP", true); p.program != 0 {
+				return p.program, p.uSize, &p.w, &p.h, blendOver
+			}
+		case imageAffine:
+			if p := r.imageProgram(&r.xfImage, "XF_IMAGE", true); p.program != 0 {
+				return p.program, p.uSize, &p.w, &p.h, blendOver
+			}
+		}
+	}
+	cl := bt.Classes()
+	if cl&(1<<gpu.ClassGeneral) == 0 && cl < 1<<gpu.NumClasses {
+		if bt.Opaque {
+			if p := r.opaqueProgram(); p.program != 0 {
+				return p.program, p.uSize, &p.w, &p.h, blendNone
+			}
+		} else if p := r.classProgramFor(cl); p.program != 0 {
+			return p.program, p.uSize, &p.w, &p.h, blendFor(false, bt.Hole, p.dual)
+		}
+	}
+	return r.program, r.uSize, &r.sizeW, &r.sizeH, blendFor(bt.Opaque, bt.Hole, r.dual)
+}
+
+func blendFor(opaque, hole, dual bool) blendState {
+	if opaque {
+		return blendNone
+	}
+	if hole {
+		if dual {
+			return blendHoleDual
+		}
+		return blendHole
+	}
+	if dual {
+		return blendOverDual
+	}
+	return blendOver
+}
+
+// batchKey returns what batch i of the frame built draws with: its
+// program and blending (gpu.Pipelines).
+func (r *Renderer) batchKey(i int) uint64 {
+	prog, _, _, _, blend := r.batchProgram(&r.b, &r.b.Batches[i])
+	return uint64(prog)<<3 | uint64(blend)
+}
+
+// drawCanvases draws the canvases s draws anew or shows into their
+// textures, unless they hold their versions already, leaving the
+// framebuffer bound as it was.
+func (r *Renderer) drawCanvases(s *scene.Scene) (err error) {
+	var outer int32
+	glGetIntegerv(glFramebufferBinding, &outer)
+	defer glBindFramebuffer(glFramebuffer, uint32(outer))
+	s.EachCanvas(func(c *scene.Image) {
+		if err == nil {
+			err = r.drawCanvas(c)
+		}
+	})
+	return err
+}
+
+func (r *Renderer) drawCanvas(c *scene.Image) error {
+	if c.W > r.maxSize || c.H > r.maxSize {
+		return nil
+	}
+	if r.canvases == nil {
+		r.canvases, r.canvasTex = map[uint64]*canvasTexture{}, map[uint32]bool{}
+	}
+	t := r.canvases[c.ID()]
+	if t == nil {
+		t = &canvasTexture{canvas: weak.Make(c)}
+		r.canvases[c.ID()] = t
+	}
+	t.lastFrame = r.frame // drawn or shown: the sweep keeps a transient canvas's texture
+	if t.tex != 0 && t.w == c.W && t.h == c.H && t.ver == c.Version() {
+		return nil
+	}
+	if t.tex == 0 || t.w != c.W || t.h != c.H {
+		if t.tex != 0 {
+			delete(r.canvasTex, t.tex)
+			glDeleteTextures(1, &t.tex)
+		}
+		t.tex, t.w, t.h = newTexture(glRGBA8, glRGBA, c.W, c.H, nil, 0), c.W, c.H
+		r.canvasTex[t.tex] = true
+		if t.fb == 0 {
+			glGenFramebuffers(1, &t.fb)
+		}
+		glBindFramebuffer(glFramebuffer, t.fb)
+		glFramebufferTexture2D(glFramebuffer, glColorAttachment0, glTexture2D, t.tex, 0)
+		if glCheckFramebufferState(glFramebuffer) != glFramebufferDone {
+			return fmt.Errorf("gl: cannot draw into a %d×%d canvas", c.W, c.H)
+		}
+	}
+	glBindFramebuffer(glFramebuffer, t.fb)
+	cs := c.Scene
+	cs.Width, cs.Height = c.W, c.H
+	// A canvas that keeps its glyphs (scene.Scene.Own) draws them from
+	// atlases of its own, in textures made for this drawing.
+	frame := [2]texture{r.mask, r.color}
+	defer func() {
+		for i, a := range [2]*texture{&r.mask, &r.color} {
+			if a.tex != frame[i].tex && a.tex != 0 {
+				glDeleteTextures(1, &a.tex)
+			}
+			*a = frame[i]
+		}
+	}()
+	if a := cs.MaskAtlas; a != nil && a != r.atlases[0] {
+		r.mask = texture{}
+		glActiveTexture(glTexture0)
+		if err := r.syncAtlas(&r.mask, a, glR8, glRed); err != nil {
+			return err
+		}
+	}
+	if a := cs.ColorAtlas; a != nil && a != r.atlases[1] {
+		r.color = texture{}
+		glActiveTexture(glTexture0)
+		if err := r.syncAtlas(&r.color, a, glRGBA8, glRGBA); err != nil {
+			return err
+		}
+	}
+	t.b.Classes, t.b.NoClasses, t.b.Opaque, t.b.NoJoin = r.b.Classes, r.b.NoClasses, r.b.Opaque, r.b.NoJoin
+	t.b.ShareMasks(&r.b)
+	err := r.drawScene(cs, &t.b)
+	t.b.ReturnMasks(&r.b)
+	if err != nil {
+		return err
+	}
+	t.ver = c.Version()
+	return nil
+}
+
+func (r *Renderer) deleteCanvas(t *canvasTexture) {
+	delete(r.canvasTex, t.tex)
+	if t.tex != 0 {
+		glDeleteTextures(1, &t.tex)
+	}
+	if t.fb != 0 {
+		glDeleteFramebuffers(1, &t.fb)
+	}
+	t.b.Release()
+}
+
+// drawScene draws s into the framebuffer bound, with b.
+func (r *Renderer) drawScene(s *scene.Scene, b *gpu.Builder) error {
+	built, err := r.buildScene(s, b)
+	if err != nil {
+		return err
+	}
+	return r.drawBuilt(built, b, nil)
+}
+
+// buildScene builds the instances of s with b, with the textures they
+// read, and returns the scene built.
+func (r *Renderer) buildScene(s *scene.Scene, b *gpu.Builder) (*scene.Scene, error) {
+	if b == &r.b {
+		// The frames' builder replays what did not change since the last
+		// frame, as the Differ finds it (gpu.Builder.Differ).
+		b.Differ = &r.diff
+	}
+	b.BlurredImage, b.Chroma = r.blurImage, r.chromaTexture
+	s = b.Build(s, r.imageTexture)
+	b.BlurredImage, b.Chroma = nil, nil
+	r.syncStops(b)
+	// Canvases' rows go up, as GL's: images showing them sample them
+	// flipped, which their source rectangles may be (scene.OpImage).
+	if len(r.canvasTex) > 0 {
+		for _, bt := range b.Batches {
+			if bt.Image == 0 || !r.canvasTex[uint32(bt.Image)] {
+				continue
+			}
+			for i := bt.Start; i < bt.Start+bt.Count; i++ {
+				if in := &b.Instances[i]; in.Params[0] == 4 {
+					in.UV[1], in.UV[3] = 1-in.UV[1], 1-in.UV[3]
+				}
+			}
+		}
+	}
+	if err := r.fitBackdrop(b); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// drawBuilt draws s, built with b (buildScene), into the framebuffer
+// bound, whole or, unless part is nil, only within its rectangles, keeping
+// what the framebuffer holds elsewhere.
+func (r *Renderer) drawBuilt(s *scene.Scene, b *gpu.Builder, part *gpu.Part) error {
 	// The framebuffer drawn into, GTK's, which the passes computing
 	// backdrops leave for their own.
 	var fb int32
@@ -664,103 +1210,300 @@ func (r *Renderer) draw(s *scene.Scene) error {
 	glDisable(glScissorTest)
 	c := s.Clear.Premul(1)
 	glClearColor(c[0], c[1], c[2], c[3])
-	glClear(glColorBufferBit)
-	if len(r.b.Instances) == 0 {
+	areas := []gpu.Scissor{{Right: int32(s.Width), Bottom: int32(s.Height)}}
+	if part != nil {
+		if len(part.Rects) == 0 {
+			return nil
+		}
+		areas = part.Rects
+		glEnable(glScissorTest)
+		for _, a := range areas {
+			// GL's scissor rectangles start at the bottom.
+			glScissor(a.Left, int32(s.Height)-a.Bottom, a.Right-a.Left, a.Bottom-a.Top)
+			glClear(glColorBufferBit)
+		}
+	} else {
+		glClear(glColorBufferBit)
+	}
+	glDisable(glScissorTest)
+	if len(b.Instances) == 0 {
 		return nil
 	}
 	glBindBuffer(glArrayBuffer, r.buf)
-	glBufferData(glArrayBuffer, len(r.b.Instances)*gpu.InstanceSize, unsafe.Pointer(&r.b.Instances[0]), glStreamDraw)
-	r.bindState(s)
-	bound, program := uintptr(r.empty), r.program
-	for _, b := range r.b.Batches {
-		sc := b.Scissor
+	glBufferData(glArrayBuffer, len(b.Instances)*gpu.InstanceSize, unsafe.Pointer(&b.Instances[0]), glStreamDraw)
+	r.bindState()
+	bound, clipMask, program, blend := uintptr(r.empty), r.empty, uint32(0), blendUnset
+	for i, bt := range b.Batches {
+		sc := bt.Scissor
 		sc.Left, sc.Top = max(sc.Left, 0), max(sc.Top, 0)
 		sc.Right, sc.Bottom = min(sc.Right, int32(s.Width)), min(sc.Bottom, int32(s.Height))
-		if b.Count == 0 || sc.Empty() {
+		if part != nil {
+			// Where its instances draw (gpu.Builder.BoundBatches).
+			sc = b.Within(i, sc)
+		}
+		if bt.Count == 0 || !meets(sc, areas) {
 			continue
 		}
-		want := r.program
-		if b.Effect != nil {
-			p := r.effectProgram(b.Effect)
-			if p.program == 0 {
-				continue
-			}
-			want = p.program
+		want, uSize, pw, ph, wantBlend := r.batchProgram(b, &bt)
+		if want == 0 {
+			continue
 		}
-		if b.Backdrop != 0 {
+		if bt.Backdrop != 0 {
 			// The effect shows what is drawn so far.
-			r.readBackdrop(uint32(fb), s.Height, r.b.Backdrops[b.Backdrop-1])
+			r.readBackdrop(uint32(fb), s.Height, b.Backdrops[bt.Backdrop-1])
 			glBindFramebuffer(glFramebuffer, uint32(fb))
 			glViewport(0, 0, int32(s.Width), int32(s.Height))
-			r.bindState(s)
+			r.bindState()
 			glActiveTexture(glTexture0 + 3)
 			glBindTexture(glTexture2D, r.backdrop[0].tex)
 			glActiveTexture(glTexture0 + 2)
-			bound, program = uintptr(r.empty), r.program
+			bound, clipMask, program, blend = uintptr(r.empty), r.empty, 0, blendUnset
+		}
+		if wantBlend != blend {
+			blend = wantBlend
+			applyBlend(blend)
 		}
 		if want != program {
 			program = want
 			glUseProgram(program)
-			if b.Effect != nil {
-				glUniform2f(r.effects[b.Effect].uSize, float32(s.Width), float32(s.Height))
+			if uSize >= 0 && (*pw != s.Width || *ph != s.Height) {
+				glUniform2f(uSize, float32(s.Width), float32(s.Height))
+				*pw, *ph = s.Width, s.Height
 			}
 		}
-		if b.Image != 0 && b.Image != bound {
-			bound = b.Image
+		if bt.Image != 0 && bt.Image != bound {
+			bound = bt.Image
 			glBindTexture(glTexture2D, uint32(bound)) // unit 2 is active
+			if bt.Chroma != 0 {
+				glActiveTexture(glTexture0 + chromaUnit)
+				glBindTexture(glTexture2D, uint32(bt.Chroma))
+				glActiveTexture(glTexture0 + 2)
+			}
+		}
+		if wantMask := or(uint32(bt.ClipMask), r.empty); wantMask != clipMask {
+			clipMask = wantMask
+			glActiveTexture(glTexture0 + 4)
+			glBindTexture(glTexture2D, clipMask)
+			glActiveTexture(glTexture0 + 2)
+		}
+		if bt.Shader != nil {
+			r.bindShader(bt)
 		}
 		// Instances draw from the batch's first: without base instances in
 		// OpenGL ES 3.0, the attributes start there.
-		offset := uintptr(b.Start * gpu.InstanceSize)
+		offset := uintptr(bt.Start * gpu.InstanceSize)
 		for i := range uint32(attributes) {
 			glVertexAttribPointer(i, 4, glFloat, false, int32(gpu.InstanceSize), offset+uintptr(i)*16)
 		}
-		// GL's scissor rectangles start at the bottom.
-		glScissor(sc.Left, int32(s.Height)-sc.Bottom, sc.Right-sc.Left, sc.Bottom-sc.Top)
-		glDrawArraysInstanced(glTriangleStrip, 0, 4, int32(b.Count))
+		// Drawn once in each rectangle of the part it meets, which are
+		// apart from each other.
+		for _, a := range areas {
+			if in := sc.Intersect(a); !in.Empty() {
+				// GL's scissor rectangles start at the bottom.
+				glScissor(in.Left, int32(s.Height)-in.Bottom, in.Right-in.Left, in.Bottom-in.Top)
+				glDrawArraysInstanced(glTriangleStrip, 0, 4, int32(bt.Count))
+			}
+		}
 	}
 	// Leave the state as GTK, which draws the area with the same context,
 	// expects it.
 	glDisable(glScissorTest)
 	glDisable(glBlend)
-	for unit := range 4 {
+	for unit := range chromaUnit + 1 {
 		glActiveTexture(glTexture0 + uint32(unit))
 		glBindTexture(glTexture2D, 0)
 	}
 	glActiveTexture(glTexture0)
 	glBindBuffer(glArrayBuffer, 0)
+	glBindBuffer(glUniformBuffer, 0)
 	glBindVertexArray(0)
 	glUseProgram(0)
-	if r.frame%120 == 0 {
-		for key, t := range r.images {
-			if r.frame-t.lastFrame > 240 {
-				glDeleteTextures(1, &t.tex)
-				delete(r.images, key)
-			}
-		}
-	}
 	return nil
 }
 
-// bindState sets the state the instances of s draw with, leaving texture
+// stopsUnit is the texture unit of the stops of gradients (uStops).
+const stopsUnit = 9
+
+// chromaUnit is the texture unit of the chroma of frames of video in NV12
+// (gpu.Batch.Chroma).
+const chromaUnit = 10
+
+// syncStops uploads the stops of the gradients b built into r.stops,
+// which r.stopsTex then is, or 0 for none.
+func (r *Renderer) syncStops(b *gpu.Builder) {
+	r.stopsTex = 0
+	w, h := b.StopsSize()
+	if w == 0 {
+		return
+	}
+	data := b.Stops
+	for len(data) < 4*w*h {
+		data = append(data, 0)
+	}
+	b.Stops = data[:len(b.Stops)]
+	glActiveTexture(glTexture0)
+	if r.stops.tex == 0 || r.stops.w != w || r.stops.h < h {
+		if r.stops.tex != 0 {
+			glDeleteTextures(1, &r.stops.tex)
+		}
+		glGenTextures(1, &r.stops.tex)
+		glBindTexture(glTexture2D, r.stops.tex)
+		// Floats of 32 bits are not filterable: nearest, or the texture is
+		// incomplete and reads as zero.
+		glTexParameteri(glTexture2D, glTextureMinFilter, glNearest)
+		glTexParameteri(glTexture2D, glTextureMagFilter, glNearest)
+		glTexParameteri(glTexture2D, glTextureWrapS, glClampToEdge)
+		glTexParameteri(glTexture2D, glTextureWrapT, glClampToEdge)
+		glTexImage2D(glTexture2D, 0, glRGBA32F, int32(w), int32(h), 0, glRGBA, glFloat, unsafe.Pointer(&data[0]))
+		r.stops.w, r.stops.h = w, h
+	} else {
+		glBindTexture(glTexture2D, r.stops.tex)
+		glTexSubImage2D(glTexture2D, 0, 0, 0, int32(w), int32(h), glRGBA, glFloat, unsafe.Pointer(&data[0]))
+	}
+	glBindTexture(glTexture2D, 0)
+	r.stopsTex = r.stops.tex
+}
+
+// target is a texture drawn into, with its framebuffer.
+type target struct {
+	tex, fb uint32
+	w, h    int
+}
+
+// fit makes t a w×h texture of RGBA8 to draw into, unless it is.
+func (t *target) fit(w, h int) error {
+	if t.tex != 0 && t.w == w && t.h == h {
+		return nil
+	}
+	if t.tex != 0 {
+		glDeleteTextures(1, &t.tex)
+	}
+	t.tex = newTexture(glRGBA8, glRGBA, w, h, nil, 0)
+	if t.fb == 0 {
+		glGenFramebuffers(1, &t.fb)
+	}
+	glBindFramebuffer(glFramebuffer, t.fb)
+	glFramebufferTexture2D(glFramebuffer, glColorAttachment0, glTexture2D, t.tex, 0)
+	if glCheckFramebufferState(glFramebuffer) != glFramebufferDone {
+		return fmt.Errorf("gl: cannot draw into a %d×%d texture", w, h)
+	}
+	t.w, t.h = w, h
+	return nil
+}
+
+func (t *target) release() {
+	if t.tex != 0 {
+		glDeleteTextures(1, &t.tex)
+	}
+	if t.fb != 0 {
+		glDeleteFramebuffers(1, &t.fb)
+	}
+	*t = target{}
+}
+
+// blurImage computes the area of img that bk says blurred
+// (gpu.Builder.BlurredImage) into a texture of the frame's own, whose
+// rows go down as an image's, as internal/raster computes it, and returns
+// it, or 0. It leaves the framebuffer bound as it was.
+func (r *Renderer) blurImage(img *scene.Image, bk scene.Backdrop) uintptr {
+	if img.W > r.maxSize || img.H > r.maxSize {
+		return 0 // its texture is smaller than bk's pixels say
+	}
+	src := uint32(r.imageTexture(img))
+	w, h := bk.Size()
+	if src == 0 || w <= 0 || h <= 0 || w > r.maxSize || h > r.maxSize {
+		return 0
+	}
+	var fb int32
+	glGetIntegerv(glFramebufferBinding, &fb)
+	defer glBindFramebuffer(glFramebuffer, uint32(fb))
+	for i := range r.blurTmp {
+		if t := &r.blurTmp[i]; t.w < w || t.h < h {
+			if t.fit(max(w, t.w), max(h, t.h)) != nil {
+				return 0
+			}
+		}
+	}
+	if r.used == len(r.blurred) {
+		r.blurred = append(r.blurred, target{})
+	}
+	out := &r.blurred[r.used]
+	r.used++
+	if out.fit(w, h) != nil {
+		return 0
+	}
+	glDisable(glBlend)
+	glEnable(glScissorTest)
+	glBindVertexArray(r.passVAO)
+	glActiveTexture(glTexture0)
+	glBindTexture(glTexture2D, src)
+	p := gpu.ImageDownPass(bk)
+	if img.Scene != nil {
+		// A canvas, whose rows go up: its row y is h-1-y.
+		p.Shift = [2]int32{0, int32(img.H - 1)}
+	} else {
+		p.Mode |= gpu.PassUnflipped
+	}
+	r.down.set(p)
+	if bk.Radius == 0 {
+		r.passInto(out, w, h)
+		glDisable(glScissorTest)
+		return uintptr(out.tex)
+	}
+	r.passInto(&r.blurTmp[0], w, h)
+	r.blur.set(gpu.ImageBlurPass(bk, [2]int32{1, 0}))
+	glBindTexture(glTexture2D, r.blurTmp[0].tex)
+	r.passInto(&r.blurTmp[1], w, h)
+	r.blur.set(gpu.ImageBlurPass(bk, [2]int32{0, 1}))
+	glBindTexture(glTexture2D, r.blurTmp[1].tex)
+	r.passInto(out, w, h)
+	glBindTexture(glTexture2D, 0)
+	glDisable(glScissorTest)
+	return uintptr(out.tex)
+}
+
+// passInto draws the program in use into the w×h texels at the start of
+// t, reading the texture bound to unit 0.
+func (r *Renderer) passInto(t *target, w, h int) {
+	glBindFramebuffer(glFramebuffer, t.fb)
+	glViewport(0, 0, int32(t.w), int32(t.h))
+	glScissor(0, 0, int32(w), int32(h))
+	glDrawArraysInstanced(glTriangleStrip, 0, 4, 1)
+}
+
+// bindState sets the state the instances draw with, leaving texture
 // unit 2, the images', active.
-func (r *Renderer) bindState(s *scene.Scene) {
-	glUseProgram(r.program)
-	glUniform2f(r.uSize, float32(s.Width), float32(s.Height))
+func (r *Renderer) bindState() {
 	glBindVertexArray(r.vao)
 	glBindBuffer(glArrayBuffer, r.buf)
-	for unit, tex := range [4]uint32{or(r.mask.tex, r.empty), or(r.color.tex, r.empty), r.empty, r.empty} {
+	for unit, tex := range [5]uint32{or(r.mask.tex, r.empty), or(r.color.tex, r.empty), r.empty, r.empty, r.empty} {
 		glActiveTexture(glTexture0 + uint32(unit))
 		glBindTexture(glTexture2D, tex)
 	}
+	glActiveTexture(glTexture0 + stopsUnit)
+	glBindTexture(glTexture2D, or(r.stopsTex, r.empty))
 	glActiveTexture(glTexture0 + 2)
-	glEnable(glBlend)
-	if r.dual {
-		glBlendFuncSeparate(glOne, glOneMinusSrc1Color, glOne, glOneMinusSrc1Alpha)
-	} else {
-		glBlendFunc(glOne, glOneMinusSrcAlpha)
-	}
 	glEnable(glScissorTest)
+}
+
+// applyBlend sets GL blending for b: disabled for opaque cores, premultiplied
+// over or hole otherwise, with dual-source blending only for shaders writing a
+// second color.
+func applyBlend(b blendState) {
+	if b == blendNone {
+		glDisable(glBlend)
+		return
+	}
+	glEnable(glBlend)
+	src := uint32(glOne)
+	if b == blendHole || b == blendHoleDual {
+		src = glZero
+	}
+	if b == blendOverDual || b == blendHoleDual {
+		glBlendFuncSeparate(src, glOneMinusSrc1Color, src, glOneMinusSrc1Alpha)
+	} else {
+		glBlendFunc(src, glOneMinusSrcAlpha)
+	}
 }
 
 // readBackdrop computes the backdrop bk of what the framebuffer fb holds,
@@ -797,6 +1540,7 @@ func (pp *passProgram) set(p gpu.Pass) {
 	glUniform1i(pp.down, p.Down)
 	glUniform1i(pp.rad, p.Radius)
 	glUniform1f(pp.sigma, p.Sigma)
+	glUniform1i(pp.mode, p.Mode)
 }
 
 // pass draws the program in use into the w×h texels at the start of
@@ -810,10 +1554,10 @@ func (r *Renderer) pass(i, w, h int) {
 
 // fitBackdrop makes the textures of backdrops as large as the scene built
 // needs, and the texture the area read is copied to.
-func (r *Renderer) fitBackdrop() error {
-	w, h := r.b.BackdropSize()
+func (r *Renderer) fitBackdrop(b *gpu.Builder) error {
+	w, h := b.BackdropSize()
 	aw, ah := 0, 0
-	for _, bk := range r.b.Backdrops {
+	for _, bk := range b.Backdrops {
 		aw, ah = max(aw, bk.Area.Dx()), max(ah, bk.Area.Dy())
 	}
 	if aw > r.grab.w || ah > r.grab.h {
@@ -860,25 +1604,67 @@ func or(a, b uint32) uint32 {
 
 // forget drops the objects of a context that is gone.
 func (r *Renderer) forget() {
-	r.program, r.vao, r.buf, r.empty = 0, 0, 0, 0
+	r.program, r.vao, r.buf, r.empty, r.ubo = 0, 0, 0, 0, 0
+	r.sizeW, r.sizeH = 0, 0
 	r.down, r.blur, r.passVAO = passProgram{}, passProgram{}, 0
+	r.classes, r.opaque, r.blit, r.blitClip, r.xfImage = [1 << gpu.NumClasses]*classProgram{}, nil, nil, nil, nil
 	clear(r.effects)
 	r.grab, r.backdrop, r.backdropFB = texture{}, [2]texture{}, [2]uint32{}
 	r.mask, r.color = texture{}, texture{}
 	clear(r.images)
+	for _, t := range r.canvases {
+		t.b.Release()
+	}
+	clear(r.canvases)
+	clear(r.canvasTex)
+	r.stops, r.stopsTex, r.blurred, r.used, r.blurTmp = texture{}, 0, nil, 0, [2]target{}
+	r.held = false
+}
+
+// Software reports whether the context draws on the CPU, as Mesa's
+// llvmpipe (where MYGO_GPU=1 has Linux draw with OpenGL anyway) and the
+// SwiftShader of browsers without a GPU, for ui's Painter.Accelerated.
+func (r *Renderer) Software() bool { return r.software }
+
+// softwareRenderer reports whether a context's renderer string names a
+// renderer drawing on the CPU (internal/linux's softwareGL, which picks
+// whether surfaces draw with OpenGL, knows Mesa's).
+func softwareRenderer(name string) bool {
+	n := strings.ToLower(name)
+	for _, s := range []string{"llvmpipe", "softpipe", "swrast", "software rasterizer", "swiftshader", "basic render driver"} {
+		if strings.Contains(n, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // Release deletes the renderer's objects when its context is current, and
 // otherwise leaves them to the context, which deletes them with itself.
 func (r *Renderer) Release() {
+	r.b.Release()
+	r.b.Classes, r.b.Opaque = true, true
 	if errLoad != nil || currentContext() != r.context {
 		r.forget()
 		return
 	}
 	for _, t := range r.images {
 		glDeleteTextures(1, &t.tex)
+		if t.chroma != 0 {
+			glDeleteTextures(1, &t.chroma)
+		}
 	}
-	for _, tex := range []*uint32{&r.mask.tex, &r.color.tex, &r.empty, &r.grab.tex, &r.backdrop[0].tex, &r.backdrop[1].tex} {
+	for _, t := range r.canvases {
+		r.deleteCanvas(t)
+	}
+	for i := range r.blurred {
+		r.blurred[i].release()
+	}
+	for i := range r.blurTmp {
+		r.blurTmp[i].release()
+	}
+	r.blurred, r.used = nil, 0
+	for _, tex := range []*uint32{&r.mask.tex, &r.color.tex, &r.empty, &r.grab.tex, &r.backdrop[0].tex, &r.backdrop[1].tex, &r.stops.tex} {
 		if *tex != 0 {
 			glDeleteTextures(1, tex)
 		}
@@ -886,6 +1672,16 @@ func (r *Renderer) Release() {
 	for i := range r.backdropFB {
 		if r.backdropFB[i] != 0 {
 			glDeleteFramebuffers(1, &r.backdropFB[i])
+		}
+	}
+	for _, p := range r.classes {
+		if p != nil && p.program != 0 {
+			glDeleteProgram(p.program)
+		}
+	}
+	for _, p := range []*classProgram{r.opaque, r.blit, r.blitClip, r.xfImage} {
+		if p != nil && p.program != 0 {
+			glDeleteProgram(p.program)
 		}
 	}
 	for _, p := range r.effects {
@@ -901,6 +1697,9 @@ func (r *Renderer) Release() {
 	if r.passVAO != 0 {
 		glDeleteVertexArrays(1, &r.passVAO)
 	}
+	if r.ubo != 0 {
+		glDeleteBuffers(1, &r.ubo)
+	}
 	if r.buf != 0 {
 		glDeleteBuffers(1, &r.buf)
 	}
@@ -911,4 +1710,46 @@ func (r *Renderer) Release() {
 		glDeleteProgram(r.program)
 	}
 	r.forget()
+}
+
+// FrameInfo describes the last frame for MYGO_FRAME_STATS.
+func (r *Renderer) FrameInfo() string {
+	switch r.redrew {
+	case redrewPart:
+		return fmt.Sprintf("redrew %s, %s", r.part.String(), r.b.Summary())
+	case redrewNothing:
+		return "unchanged"
+	}
+	return r.b.Summary()
+}
+
+// sweep frees the textures of images no frame drew for a while, and
+// those of canvases gone, or transient and not drawn this frame: render
+// calls it every 120 frames.
+func (r *Renderer) sweep() {
+	for key, t := range r.images {
+		if r.frame-t.lastFrame > 240 {
+			glDeleteTextures(1, &t.tex)
+			if t.chroma != 0 {
+				glDeleteTextures(1, &t.chroma)
+			}
+			delete(r.images, key)
+		}
+	}
+	for key, t := range r.canvases {
+		if c := t.canvas.Value(); c == nil || c.Transient && t.lastFrame != r.frame {
+			r.deleteCanvas(t)
+			delete(r.canvases, key)
+		}
+	}
+}
+
+// meets reports whether sc meets one of areas.
+func meets(sc gpu.Scissor, areas []gpu.Scissor) bool {
+	for _, a := range areas {
+		if !sc.Intersect(a).Empty() {
+			return true
+		}
+	}
+	return false
 }

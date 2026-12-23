@@ -1,24 +1,24 @@
 package mygo
 
 import (
+	"cmp"
 	"context"
-	"crypto/rand"
-	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"image/color"
 	"log"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
-	"github.com/egoist/mygo/internal/bridge"
 	"github.com/egoist/mygo/internal/platform"
 	"github.com/egoist/mygo/internal/surface"
 )
@@ -62,12 +62,17 @@ type Rectangle struct{ X, Y, Width, Height int }
 // WindowOptions configures NewWindow. The zero value is a visible,
 // resizable 800x600 window centered on screen.
 type WindowOptions struct {
+	// OwnScene opens the window as a window of the system's own on iPad, beside
+	// the app's others, which ios.multipleWindows in mygo.json allows. Elsewhere
+	// it's a window as any: on a phone or Android, over the one before.
+	OwnScene bool
 	// Title of the window. Defaults to the application name. The title
 	// follows the page's <title> unless an OnPageTitleUpdated listener
 	// prevents it.
 	Title string
 	// URL is loaded right after the window is created. "/" and other URLs
 	// without a scheme are pages of the app's frontend (see LoadURL).
+	// Page.SessionState, when set, takes its place.
 	URL string
 
 	// Width and Height of the window in DIPs (default 800x600).
@@ -76,14 +81,43 @@ type WindowOptions struct {
 	// of the whole window.
 	UseContentSize bool
 	// X and Y of the top-left corner. The window is centered when both are
-	// zero.
-	X, Y                int
+	// zero, unless Position is set.
+	X, Y int
+	// Position, when set, is where the top-left corner goes, taken as
+	// given even at 0, 0: the window is not centered, and X and Y are
+	// ignored. Nil keeps the rule of X and Y.
+	Position *Point
+	// MinWidth, MinHeight, MaxWidth and MaxHeight limit the window's size,
+	// or the page area's with UseContentSize; 0 means no limit.
 	MinWidth, MinHeight int
 	MaxWidth, MaxHeight int
+	// FitContent sizes the page area to its page's content, and follows
+	// it as it changes, as FlyoutOptions.FitContent sizes a flyout: a
+	// panel showing a launcher's results, say. Width and Height are its
+	// size until the page tells its own. MinWidth, MinHeight, MaxWidth
+	// and MaxHeight bound it, and the work area of its display. It changes
+	// only when the content's size does, and only in the dimension that
+	// changed, so a size the user gives a resizable window holds until
+	// then, and not while the window is maximized or in full screen.
+	// Native UI (Content) does not fit.
+	FitContent bool
 
 	// Hidden creates the window without showing it. Call Show, typically
 	// from OnReadyToShow, to avoid a blank window while the page loads.
 	Hidden bool
+	// ConsumeActivationClick consumes the click that makes a non-key
+	// window key, without sending the press to its content (macOS,
+	// Windows). It applies to the page, native UI and embedded WebViews;
+	// system window controls keep their own behavior, while custom
+	// title-bar drag regions (`--app-region: drag`, `ui.Element.DragWindow`)
+	// require the window to be active first. On Windows, a regular
+	// WebView2 page (without Content) disables its child control while
+	// inactive so the activation click reaches the host window, which
+	// also prevents wheel scrolling, hover and file drops on that page
+	// until the window is active; native UI and embedded WebViews keep
+	// all three while inactive. By default the activation click also
+	// reaches the content. Other platforms ignore it.
+	ConsumeActivationClick bool
 	// Frameless removes the title bar and window chrome. Mark draggable
 	// areas with the CSS `--app-region: drag`.
 	Frameless bool
@@ -102,17 +136,37 @@ type WindowOptions struct {
 	// goes this far from the top-left corner of the window.
 	TrafficLightPosition *Point
 	// TitleBarHeight is the height of the title bar that the page of a
-	// window with a hidden title bar draws (Linux, Windows): the window
-	// controls fill it on Windows and are centered in it on Linux. Zero is
-	// 32 on Windows, as Windows 11's own title bars, and the height of the
-	// desktop's header bars on Linux.
+	// window with a hidden title bar draws: the window controls fill it on
+	// Windows and are centered in it on Linux and macOS, where
+	// TrafficLightPosition, if set, wins over it. Zero is 32 on Windows, as
+	// Windows 11's own title bars, the height of the desktop's header bars
+	// on Linux, and AppKit's own on macOS.
 	TitleBarHeight int
+	// HideWindowButtons hides the window controls of a window with a hidden
+	// title bar (TitleBarStyle), which keeps the rest of it: the shadow,
+	// the rounded corners and the resizing edges, the top one included,
+	// which a Frameless window lacks on Windows. The page or the view draws
+	// its own controls, anywhere, and calls Minimize, Maximize, Unmaximize
+	// and Close; the --mygo-titlebar-* CSS variables and
+	// ui.Context.TitleBar are then zero.
+	HideWindowButtons bool
+	// HideTabsWhenPushed hides the bar of tabs on phones while this window,
+	// pushed (Window.Push) onto a tab's stack, is on it, with the windows
+	// pushed over it, as UIKit's hidesBottomBarWhenPushed. It has no effect
+	// on desktops.
+	HideTabsWhenPushed bool
 
-	DisableResize     bool
-	DisableMove       bool
-	DisableMinimize   bool
-	DisableMaximize   bool
-	DisableClose      bool
+	DisableResize   bool
+	DisableMove     bool
+	DisableMinimize bool
+	DisableMaximize bool
+	DisableClose    bool
+	// DisableFocus keeps the window from taking focus or activating the
+	// application when shown or clicked: pointer input still reaches the
+	// window, Focus is a no-op, and IsFocused stays false. Because it never
+	// takes keyboard focus, it cannot receive text input. Desktop only;
+	// flyouts follow FlyoutOptions.Focusable instead.
+	DisableFocus      bool
 	DisableFullScreen bool
 	DisableShadow     bool
 	AlwaysOnTop       bool
@@ -140,79 +194,328 @@ type WindowOptions struct {
 	// material can show one, and it has no menu bar: Alt and F10 open its
 	// menus in a popup.
 	Vibrancy Vibrancy
+	// VibrancyTint tints the material, in the syntax of BackgroundColor:
+	// "#80ff0000", "rgba(255, 0, 0, 0.5)", or "light-dark(...)" to follow
+	// the appearance. Only macOS 26's Liquid Glass takes a tint; other
+	// materials and platforms ignore it.
+	VibrancyTint string
+	// CornerRadius rounds a frameless window's corners on macOS, in DIPs:
+	// its content and material are cut to them, and its shadow follows
+	// them, as a launcher's or a floating panel's. The window need not be
+	// Transparent: its BackgroundColor fills its content, inside the
+	// corners. On a titled window, macOS draws its corners at this radius
+	// in place of the system's, and still widens them near the rounded
+	// corners of a display, as it does its own. For that MyGo overrides
+	// private methods of AppKit's window frame, in classes it defines
+	// only when it creates the app's first titled window with a radius:
+	// App Review may reject an app for the Mac App Store that uses private
+	// API, so such an app should give its titled windows none. A
+	// frameless window's corners use public API alone. Windows 11 rounds a
+	// frameless window given one with the corners of its own windows,
+	// whatever the radius. On Windows 10 and Linux, whose windows keep
+	// square corners, a Transparent frameless window's native UI cuts its
+	// frames to the radius itself, as does, on Linux, a Transparent one
+	// with a hidden title bar (TitleBarHidden, TitleBarHiddenInset), which
+	// the window manager does not decorate.
+	CornerRadius int
 	// Opacity of the window between 0 and 1 (default 1).
 	Opacity float64
-	// Parent makes this window a child window that stays on top of it.
+	// IgnoreMouseEvents creates the window letting the mouse through to
+	// what is behind it, as SetIgnoreMouseEvents(true) does: an overlay
+	// that marks a part of the screen never takes a click, not even
+	// between its creation and that call.
+	IgnoreMouseEvents bool
+	// ContentProtection creates the window excluded from screenshots and
+	// screen recordings, as SetContentProtection(true) does: a recording
+	// HUD or selection overlay never flashes into a capture between its
+	// creation and that call (macOS, Windows).
+	ContentProtection bool
+	// Parent makes this window a child window that stays on top of it
+	// and closes with it. It can go to any display, and stays where it is
+	// as its parent moves. On macOS it is ordered above its parent
+	// whenever the parent comes in front, stays above a parent that is
+	// AlwaysOnTop, goes with it into full screen, and hides while the
+	// parent is minimized or hidden. The Parent may be a flyout, a tray's
+	// included: without X and Y, the window is centered over it, in the
+	// work area of its display, and stays above it.
 	Parent *Window
-	// Modal makes a child window modal to its Parent.
+	// Modal makes a child window modal to its Parent, which takes no
+	// input until it closes: a sheet of the parent on macOS, unless the
+	// parent is a flyout. A flyout stays open while a window is modal to
+	// it, wherever the keyboard goes, and closing the flyout closes the
+	// window: a confirmation a tray's flyout asks for, wider than it.
 	Modal bool
+
+	// Panel makes the window a panel, as the windows of launchers and
+	// quick entry (Spotlight, Raycast) are: it floats above the windows of
+	// all apps, on whichever Space or virtual desktop the user is on, over
+	// full-screen apps too, and stays out of the taskbar, the Dock and the
+	// app switcher. It cannot be minimized, maximized or go full screen. On
+	// macOS, showing or focusing it gives it the keyboard without
+	// activating the app, so the app the user was in stays active and gets
+	// the keyboard back when the panel hides.
+	Panel bool
 
 	// Page configures the window's web page.
 	Page PageOptions
 
 	// StateKey remembers the window's position, size, and maximized and
 	// full screen state under this key, in window-state.json in
-	// PathUserData, which is written when the window closes and when the
-	// app quits. A window created with the same key, for example at the
-	// next launch, gets them back as long as it would show on a connected
-	// display: they override X, Y, Width, Height, UseContentSize,
-	// Maximized and FullScreen.
+	// PathUserData or the store of App.SetWindowStateStore, saved when
+	// the window closes and when the app quits. A window created with the
+	// same key, for example at the next launch, gets them back as long as
+	// it would show on a connected display: they override X, Y, Position,
+	// Width, Height, Maximized and FullScreen. With UseContentSize, the
+	// size limits are still the page area's.
+	// App.ClearWindowStates forgets them.
 	StateKey string
 
 	// Content makes the window show a user interface MyGo draws itself,
 	// on the GPU where it can, instead of a web page: create it with
 	// package ui. The window then has no page (Window.Page is nil): URL
 	// and Page are ignored.
+	//
+	// The view first runs once NewWindow returned, so that it can use the
+	// window NewWindow returns, kept in a variable:
+	//
+	//	a.win = mygo.NewWindow(mygo.WindowOptions{Content: ui.View(func() {
+	//		ui.Text(a.win.Title())
+	//	})})
+	//
+	// Called on the main thread, as in App.WhenReady or an event handler,
+	// NewWindow leaves showing the window to the main loop's next turn, or
+	// to the first method that acts on it, such as IsVisible or Maximize,
+	// which finds it shown. Called from another goroutine, NewWindow shows
+	// the window and returns while the main thread goes on drawing it:
+	// guard the variable there, or set it with Window.Update.
 	Content Content
 }
+
+// WindowState is what WindowOptions.StateKey remembers of a window: its
+// bounds in the normal state, which it gets back when it leaves the
+// maximized or full screen state, and that state.
+type WindowState struct {
+	X          int  `json:"x"`
+	Y          int  `json:"y"`
+	Width      int  `json:"width"`
+	Height     int  `json:"height"`
+	Maximized  bool `json:"maximized,omitempty"`
+	FullScreen bool `json:"fullScreen,omitempty"`
+	// PixelX, PixelY, PixelWidth and PixelHeight are the normal bounds in
+	// the screen's pixels, which Windows keeps: where displays have
+	// different scales, X and Y change with the scales, and earlier
+	// versions' cannot tell the displays apart. Without them, a window is
+	// centered there when the displays have different scales.
+	PixelX      int `json:"pixelX,omitzero"`
+	PixelY      int `json:"pixelY,omitzero"`
+	PixelWidth  int `json:"pixelWidth,omitzero"`
+	PixelHeight int `json:"pixelHeight,omitzero"`
+}
+
+// WindowStateStore keeps the states of the windows with a
+// WindowOptions.StateKey, by key, for App.SetWindowStateStore. MyGo calls
+// it on the main thread, so it should return quickly. It keeps every
+// field of a state, as JSON does: on Windows, a window whose state lost
+// its pixels (WindowState.PixelX) is centered when the displays have
+// different scales.
+//
+// In a quit, the states are saved after the OnBeforeQuit listeners have
+// run, as each window closes, and once more after the event loop has
+// stopped, right before the OnQuit listeners run: states that the app
+// removes from the store itself in OnBeforeQuit are written again.
+// App.ClearWindowStates drops them for good instead, from any of those
+// listeners or at any other time, through SaveWindowStates with no
+// states.
+type WindowStateStore interface {
+	// LoadWindowStates returns the saved states. It is called once, when
+	// the first window with a StateKey is created. Without states (nil, or
+	// an error) windows get their options.
+	LoadWindowStates() (map[string]WindowState, error)
+	// SaveWindowStates replaces the saved states with states, which the
+	// store may keep. It is called when a window with a StateKey closes
+	// and when the app quits, if a state changed, and with an empty map
+	// by App.ClearWindowStates. After an error the next call saves the
+	// states again.
+	SaveWindowStates(states map[string]WindowState) error
+}
+
+// SetWindowStateStore keeps the states of windows (WindowOptions.StateKey)
+// in s, such as the app's own database, instead of window-state.json in
+// PathUserData. nil restores the file. Call it before the first window
+// with a StateKey is created, usually before Run. Browsers keep no window
+// state, and never call s.
+func (a *Application) SetWindowStateStore(s WindowStateStore) {
+	a.mu.Lock()
+	a.stateStore = s
+	a.mu.Unlock()
+}
+
+// ClearWindowStates forgets the states of the windows
+// (WindowOptions.StateKey), as an app's "Reset settings" does: it saves
+// no states to the store (window-state.json, or the store of
+// SetWindowStateStore, with an empty map), and the windows save theirs no
+// more for the rest of the run. The windows open keep their bounds; those
+// created afterwards, as those of the next launch, get their options.
+// It may be called at any time, from any goroutine, from the OnBeforeQuit,
+// OnWillQuit and OnQuit listeners too, which run before the quit's last
+// save, and before Run. It returns the store's error; the next save, when
+// a window closes or the app quits, tries again.
+func (a *Application) ClearWindowStates() error { return onMainValue(clearWindowStates) }
 
 // Window is a native window hosting a web page, or the Content of package
 // ui. Create windows with NewWindow once the application is ready.
 type Window struct {
 	id     int
 	parent *Window
+	// flyout places a window NewFlyout created, at flyoutSize, the size
+	// it asked for. Main thread only.
+	flyout     *platform.Flyout
+	flyoutSize platform.Size
+	// panel is WindowOptions.Panel.
+	panel bool
+	// cornerRadius is WindowOptions.CornerRadius: the content rounds its
+	// own corners to it where the system does not (Windows 10, Linux).
+	cornerRadius int
+	// transparent is WindowOptions.Transparent: the window shows what is
+	// behind it, so that the arc of its corners has something to show.
+	// frameless is WindowOptions.Frameless.
+	transparent, frameless bool
+	// active tells that the window is drawn as active (active.go);
+	// focusKnown, that it had the keyboard once or showed without it;
+	// keepActive, that SetActiveAppearance keeps it active. Main thread
+	// only.
+	active, focusKnown, keepActive bool
+	// focusedAt orders the windows by when they last had the keyboard,
+	// from focusCount, 0 for never: raiseApp shows the latest. Main
+	// thread only.
+	focusedAt uint64
+	// fit sizes a window that takes its page's size (FitContent), nil
+	// for others. Main thread only.
+	fit *fitContent
+	// host is the window a web view is in, for the page of a web view
+	// (webView); webViews are the pages of a window's web views, guarded
+	// by the lock of windows.
+	host     *Window
+	webView  *WebView
+	webViews []*Window
 	// pg is the window's page, which Page returns unless the window shows
 	// native UI.
 	pg *Page
-	// content is WindowOptions.Content; conn connects it to the native
+	// content tells that the window shows WindowOptions.Content, which
+	// the window hands to its surface as it attaches it and keeps no
+	// reference to: the Content's view, and all it reaches, stays only as
+	// long as the window is open (#1281). conn connects it to the native
 	// surface (main thread only). devTools tells that PageOptions.DevTools
 	// turned the developer tools on: the web inspector, or the inspector
 	// of the Content.
-	content      Content
+	content      bool
 	conn         *surface.Conn
 	devTools     bool
 	invalidating atomic.Bool
+	// userScripts are the scripts the window's pages run at document
+	// start: the bridge, the preferences and the preload script. Main
+	// thread only.
+	userScripts []platform.UserScript
 	// secret starts every message of the bridge in this window's pages.
 	// Only the bridge knows it, so messages posted from elsewhere (an
 	// iframe of another origin) are ignored.
 	secret string
+	// runtimeName is kept for later builds of the page's scripts.
+	runtimeName string
+	// preload is PageOptions.PreloadScript, which the scripts of the pages
+	// loaded later keep (pageScripts), in their iframes too with
+	// preloadAllFrames.
+	preload          string
+	preloadAllFrames bool
 
 	// native is only accessed on the main thread; nil once destroyed.
 	native    platform.Window
 	destroyed atomic.Bool
 	shown     bool
 	readyShow bool
+	// loads counts the loads the app asked the page for, so that a failed
+	// load knows whether its listeners started another. Main thread only.
+	loads int
+	// showLater tells that NewWindow left showing the window of native UI
+	// to the main loop's next turn (settleShow), and framing that its
+	// content draws a frame. Main thread only.
+	showLater, framing bool
 	// background is the BackgroundColor, if any. Main thread only.
 	background *background
+	// vibrancyTint is VibrancyTint, if any. Main thread only.
+	vibrancyTint *background
 	// hiddenTitleBar is a TitleBarStyle that hides the title bar: the pages
 	// hear the room the window controls take. Main thread only.
 	hiddenTitleBar bool
 	menu           *Menu
+	// thumbBar is what SetThumbBar set last; a button's Click is looked up
+	// here by the position the shell reports. Main thread only.
+	thumbBar []ThumbButton
+	// title is the title the app or the page set; representedFile and
+	// documentEdited are the document the window shows. Main thread only.
+	title           string
+	representedFile string
+	documentEdited  bool
 	// stateKey is WindowOptions.StateKey; stateTimer captures the state
 	// once it settled. Main thread only.
 	stateKey   string
 	stateTimer *time.Timer
+	// devSlot is the place, from 1, of a window without a stateKey in
+	// what mygo dev keeps of the windows (restoreDevWindow), 0 for none.
+	// Main thread only.
+	devSlot int
 
 	// trusted reports whether the current page may call bound methods.
 	// Main thread only.
 	trusted        bool
 	trustedOrigins []string
+	// untrusted is PageOptions.Untrusted; origin is the origin of its
+	// current page. Main thread only.
+	untrusted bool
+	origin    string
+	// html is the document LoadHTML loaded, while it is the page's or
+	// about to be. Main thread only.
+	html *htmlDocument
 
-	mu                sync.Mutex
-	openHandler       func(WindowOpenRequest) *WindowOptions
-	permissionHandler func(PermissionRequest) bool
-	// link is the IPC state of the current page.
-	link *pageLink
+	mu                 sync.Mutex
+	openHandler        func(WindowOpenRequest) *WindowOptions
+	permissionHandler  func(PermissionRequest) bool
+	authHandler        func(AuthRequest) AuthResponse
+	certificateHandler func(CertificateError) bool
+	clientCertHandler  func(ClientCertificateRequest) ClientCertificateResponse
+	pageCtx            context.Context
+	pageCancel         context.CancelFunc
+	// channels are those of the current page, by the page's id for them.
+	channels map[int64]*channel
+	// closedEarly holds the channels the current page closed before
+	// their calls made them, with the page's token.
+	closedEarly map[int64]string
+	// sourceStates holds the page-to-Go streams of the current page: its
+	// state, which the sources' hook registers. It is opaque so a window
+	// without sources names none of their types.
+	sourceStates any
+	// cancels are the calls of the current page that it may cancel, by
+	// the page's id for them, with the page's token.
+	cancels map[int64]pageCancel
+	// ran holds the ids of the calls of the current page that ran and
+	// are over, oldest first: a cancel that comes after their reply left
+	// finds them here, and is dropped.
+	ran []int64
+	// canceledEarly holds the calls the current page canceled before
+	// their calls made them, with the page's token.
+	canceledEarly map[int64]string
+
+	outMu    sync.Mutex
+	outbox   []message
+	flushing bool
+	// held keeps events until the page's DOM is ready, so events sent right
+	// after creating a window or during a navigation are not lost.
+	held     []message
+	domReady bool
+	// pageSink, set for the browser tab of `mygo dev` a Window stands for
+	// (devbrowser.go), takes the scripts of messages for the page, which a
+	// web view would run.
+	pageSink func(js string)
 
 	onClose            listeners[func(*CloseEvent)]
 	onClosed           listeners[func()]
@@ -239,6 +542,42 @@ type Window struct {
 	onDidFinishLoad    listeners[func()]
 	onDidFailLoad      listeners[func(*LoadError)]
 	onRenderGone       listeners[func(string)]
+
+	// themeColor is the page's theme color, as its bridge told it, and
+	// hasThemeColor whether it has one. themeColorPending is set from a
+	// navigation's commit until the new page tells its color, which it
+	// does by the time its DOM is ready; a page without the bridge (an
+	// image) never does, and has none once it loaded. Main thread only.
+	themeColor          platform.Color
+	hasThemeColor       bool
+	themeColorPending   bool
+	onThemeColorChanged listeners[func(color.NRGBA, bool)]
+
+	// audible is what the backend last told of the page's sound
+	// (AudibleChanged), so that listeners hear only changes. Main thread
+	// only.
+	audible          bool
+	onAudibleChanged listeners[func(bool)]
+
+	// contextTarget is what the bridge recorded of the page's latest
+	// contextmenu event, until a context menu opens; shownContextMenu
+	// the menu shown last, whose items' Click is found by their weak IDs
+	// once chosen (context_menu.go). Main thread only.
+	contextTarget    *contextTarget
+	shownContextMenu *Menu
+	onContextMenu    listeners[func(*ContextMenuEvent)]
+	// consoleHooked tells that the window's pages get the console script,
+	// while the page has OnConsoleMessage listeners (console.go). Main
+	// thread only.
+	consoleHooked    bool
+	onConsoleMessage listeners[func(ConsoleMessage)]
+	onFileChooser    listeners[func(*FileChooser)]
+	inFileChooser    bool // main thread only: inside handleFileChooser
+	// capture is what the backend last told of the page's capture of
+	// each CaptureKind (CaptureStateChanged), so that listeners hear only
+	// changes. Main thread only.
+	capture               [CaptureDisplay + 1]platform.CaptureState
+	onCaptureStateChanged listeners[func(CaptureKind, CaptureState)]
 }
 
 // LoadError describes a failed page load.
@@ -260,6 +599,11 @@ type WindowOpenRequest struct {
 	// Width and Height requested through window.open() features; 0 when
 	// not specified.
 	Width, Height int
+	// UserInitiated is true when a user's gesture opened the window: a
+	// click on the link, or a click or key press whose handler called
+	// window.open(). It is false for a window a script opened on its own,
+	// as a pop-up from a timer or at load, which a handler may refuse.
+	UserInitiated bool
 }
 
 var windows struct {
@@ -268,6 +612,10 @@ var windows struct {
 	list    []*Window
 	focused *Window
 }
+
+// focusCount counts the times a window took the keyboard
+// (Window.focusedAt). Main thread only.
+var focusCount uint64
 
 // NewWindow creates a window. It must be called after the application is
 // ready (see Application.WhenReady); when called from another goroutine it
@@ -278,16 +626,36 @@ func NewWindow(opts WindowOptions) *Window {
 	if err != nil {
 		panic(err)
 	}
-	if !isMainThread() {
+	tint, err := backgroundOption(opts.VibrancyTint)
+	if err != nil {
+		panic(err)
+	}
+	return createWindow("NewWindow", opts, bg, tint, nil)
+}
+
+// createWindow creates a window, or a flyout, once the application is
+// ready.
+func createWindow(caller string, opts WindowOptions, bg, tint *background, flyout *flyoutOptions) *Window {
+	main := isMainThread()
+	if !main {
 		App.waitReady()
 	} else if !App.IsReady() {
-		panic("mygo: NewWindow called before the application is ready; create windows in App.WhenReady")
+		panic("mygo: " + caller + " called before the application is ready; create windows in App.WhenReady")
 	}
 	var w *Window
-	onMain(func() { w = newWindow(opts, bg, 0) })
+	onMain(func() {
+		w = newWindow(opts, bg, tint, 0, flyout)
+		if !main {
+			// Called from another goroutine, NewWindow returns while the
+			// main thread goes on drawing: the window of native UI shows
+			// before it does, as one of a page.
+			w.settleShow()
+		}
+	})
 	if w == nil {
 		// The event loop has already stopped.
 		w = &Window{}
+		w.pg = &Page{w}
 		w.destroyed.Store(true)
 	}
 	return w
@@ -317,52 +685,109 @@ func (w *Window) backgroundColor() *platform.Color {
 	return &c
 }
 
+// vibrancyTintColor returns the window's material tint for the current
+// appearance, or nil. Main thread only.
+func (w *Window) vibrancyTintColor() *platform.Color {
+	if w.vibrancyTint == nil {
+		return nil
+	}
+	c := w.vibrancyTint.light
+	if w.vibrancyTint.dark != c && backend().Theme().IsDark() {
+		c = w.vibrancyTint.dark
+	}
+	return &c
+}
+
 // updateBackgrounds gives windows with a light and a dark background the
 // one of the current appearance. Main thread only.
 func updateBackgrounds() {
-	for _, w := range Windows() {
+	for _, w := range pageWindows() {
 		if bg := w.background; w.native != nil && bg != nil && bg.light != bg.dark {
 			w.native.SetBackgroundColor(*w.backgroundColor())
+		}
+		if tint := w.vibrancyTint; w.native != nil && tint != nil && tint.light != tint.dark {
+			w.native.SetVibrancyTint(w.vibrancyTintColor())
 		}
 	}
 }
 
-func newWindow(opts WindowOptions, bg *background, native uintptr) *Window {
+func newWindow(opts WindowOptions, bg, tint *background, native uintptr, flyout *flyoutOptions) *Window {
 	windows.Lock()
 	windows.nextID++
 	id := windows.nextID
 	windows.Unlock()
 
-	w := &Window{id: id, parent: opts.Parent, trustedOrigins: opts.Page.TrustedOrigins, secret: rand.Text(), stateKey: opts.StateKey, background: bg, content: opts.Content}
+	w := &Window{id: id, parent: opts.Parent, trustedOrigins: opts.Page.TrustedOrigins, untrusted: opts.Page.Untrusted, secret: randomText(), stateKey: opts.StateKey, background: bg, vibrancyTint: tint, content: opts.Content != nil, panel: opts.Panel && flyout == nil, active: true, cornerRadius: opts.CornerRadius, transparent: opts.Transparent, frameless: opts.Frameless}
 	w.pg = &Page{w}
-	w.hiddenTitleBar = !opts.Frameless && (opts.TitleBarStyle == TitleBarHidden || opts.TitleBarStyle == TitleBarHiddenInset)
-	w.link = newPageLink(w, "window "+strconv.Itoa(id), func(js string) {
-		if w.native != nil {
-			w.native.Eval(js)
+	if flyout != nil {
+		w.fit = flyout.fit
+	} else if opts.Content == nil && opts.FitContent {
+		w.fit = &fitContent{
+			min: platform.Size{Width: opts.MinWidth, Height: opts.MinHeight},
+			max: platform.Size{Width: opts.MaxWidth, Height: opts.MaxHeight},
 		}
-	})
+	}
+	w.hiddenTitleBar = !opts.Frameless && (opts.TitleBarStyle == TitleBarHidden || opts.TitleBarStyle == TitleBarHiddenInset)
+	w.resetPage()
 	popts := w.platformOptions(&opts)
 	popts.BackgroundColor = w.backgroundColor()
 	popts.Surface = opts.Content != nil
+	popts.OwnScene = opts.OwnScene
 	if opts.Transparent {
 		// Backends keep transparent windows clear; so do theme changes.
 		w.background = nil
 	}
 	popts.Native = native
+	if flyout != nil {
+		w.flyout = flyout.flyout
+		if t := flyout.tray; t != nil {
+			if t.native == nil {
+				panic("mygo: NewFlyout: the tray was destroyed")
+			}
+			w.flyout.Tray = t.native
+		}
+		w.flyoutSize = platform.Size{Width: popts.Width, Height: popts.Height}
+		popts.Flyout = w.flyout
+		popts.Focusable = w.flyout.Focusable
+		popts.Center = false
+	}
 	w.devTools = popts.DevTools
 	if w.stateKey != "" {
 		restoreWindowState(w.stateKey, popts)
+	} else {
+		w.restoreDevWindow(popts, native)
+	}
+	w.title = popts.Title
+	if s := opts.Page.Session; s != nil && opts.Content == nil {
+		store, err := s.attach()
+		if err != nil {
+			panic(fmt.Sprintf("mygo: cannot create window: %v", err))
+		}
+		w.joinSession(s)
+		popts.DataStore = store
 	}
 	nw, err := backend().NewWindow(popts, &windowHandler{w})
 	if err != nil {
+		w.detachSession()
 		panic(fmt.Sprintf("mygo: cannot create window: %v", err))
 	}
 	w.native = nw
-	if w.stateKey != "" {
+	if opts.IgnoreMouseEvents {
+		// Before the window shows, and on the turn that made it: no click
+		// reaches it in between.
+		nw.SetIgnoreMouseEvents(true)
+	}
+	if opts.ContentProtection {
+		// Before the window shows, so it never appears in a capture frame.
+		nw.SetContentProtection(true)
+	}
+	if w.stateKey != "" || w.devSlot > 0 {
 		w.initState(popts)
 	}
-	if w.content != nil {
-		w.attachContent()
+	if w.content {
+		w.attachContent(opts.Content)
+	} else {
+		startContentRules(nw, opts.Page.ContentRules)
 	}
 
 	windows.Lock()
@@ -370,10 +795,23 @@ func newWindow(opts WindowOptions, bg *background, native uintptr) *Window {
 	windows.Unlock()
 
 	fire1(&App.onWindowCreated, w)
-	if opts.URL != "" && w.content == nil {
-		w.pg.LoadURL(opts.URL)
+	if !w.content {
+		w.loadPage(opts.Page.SessionState, opts.URL)
 	}
-	if !opts.Hidden {
+	switch {
+	case opts.Hidden:
+	case w.content:
+		// The window of native UI shows, and its view runs for the first
+		// frame, once NewWindow returned on the main thread, so that the
+		// view can use what NewWindow returns (#1053): shown now, the
+		// window would draw its first frame at once on some systems, as
+		// AppKit may display a window it orders in and Windows a window
+		// maximized as it shows. The frame the content asked for draws on
+		// that turn as well, while the window is still hidden, as a
+		// window made Hidden draws its first, or as it shows.
+		w.showLater = true
+		postMain(w.settleShow)
+	default:
 		w.Show()
 	}
 	return w
@@ -381,39 +819,65 @@ func newWindow(opts WindowOptions, bg *background, native uintptr) *Window {
 
 func (w *Window) platformOptions(o *WindowOptions) *platform.WindowOptions {
 	po := o.Page
+	x, y, center := o.X, o.Y, o.X == 0 && o.Y == 0
+	if o.Position != nil {
+		x, y, center = o.Position.X, o.Position.Y, false
+	}
 	p := &platform.WindowOptions{
-		Title:          o.Title,
-		X:              o.X,
-		Y:              o.Y,
-		Width:          or(o.Width, 800),
-		Height:         or(o.Height, 600),
-		Center:         o.X == 0 && o.Y == 0,
-		UseContentSize: o.UseContentSize,
-		MinSize:        platform.Size{Width: o.MinWidth, Height: o.MinHeight},
-		MaxSize:        platform.Size{Width: o.MaxWidth, Height: o.MaxHeight},
-		Resizable:      !o.DisableResize,
-		Movable:        !o.DisableMove,
-		Minimizable:    !o.DisableMinimize,
-		Maximizable:    !o.DisableMaximize,
-		Closable:       !o.DisableClose,
-		Focusable:      true,
-		Fullscreenable: !o.DisableFullScreen,
-		AlwaysOnTop:    o.AlwaysOnTop,
-		FullScreen:     o.FullScreen,
-		Maximized:      o.Maximized,
-		SkipTaskbar:    o.SkipTaskbar,
-		AutoHideMenu:   o.AutoHideMenuBar,
-		HasShadow:      !o.DisableShadow,
-		Frameless:      o.Frameless,
-		Transparent:    o.Transparent,
-		TitleBarStyle:  string(o.TitleBarStyle),
-		TitleBarHeight: max(o.TitleBarHeight, 0),
-		Vibrancy:       string(o.Vibrancy),
-		Opacity:        o.Opacity,
-		Modal:          o.Modal,
-		UserAgent:      po.UserAgent,
-		Zoom:           po.ZoomFactor,
-		Schemes:        Protocol.schemes(),
+		Title:              o.Title,
+		X:                  x,
+		Y:                  y,
+		Width:              or(o.Width, 800),
+		Height:             or(o.Height, 600),
+		Center:             center,
+		UseContentSize:     o.UseContentSize,
+		ContentLimits:      o.UseContentSize,
+		MinSize:            platform.Size{Width: o.MinWidth, Height: o.MinHeight},
+		MaxSize:            platform.Size{Width: o.MaxWidth, Height: o.MaxHeight},
+		Resizable:          !o.DisableResize,
+		Movable:            !o.DisableMove,
+		Minimizable:        !o.DisableMinimize,
+		Maximizable:        !o.DisableMaximize,
+		Closable:           !o.DisableClose,
+		Focusable:          !o.DisableFocus,
+		Fullscreenable:     !o.DisableFullScreen,
+		AlwaysOnTop:        o.AlwaysOnTop,
+		FullScreen:         o.FullScreen,
+		Maximized:          o.Maximized,
+		SkipTaskbar:        o.SkipTaskbar,
+		AutoHideMenu:       o.AutoHideMenuBar,
+		HasShadow:          !o.DisableShadow,
+		Frameless:          o.Frameless,
+		Transparent:        o.Transparent,
+		TitleBarStyle:      string(o.TitleBarStyle),
+		TitleBarHeight:     max(o.TitleBarHeight, 0),
+		HideWindowButtons:  o.HideWindowButtons,
+		HideTabsWhenPushed: o.HideTabsWhenPushed,
+		Vibrancy:           string(o.Vibrancy),
+		VibrancyTint:       w.vibrancyTintColor(),
+		CornerRadius:       max(o.CornerRadius, 0),
+		Opacity:            o.Opacity,
+		Modal:              o.Modal,
+		UserAgent:          po.UserAgent,
+		UserAgentSuffix:    strings.TrimSpace(po.UserAgentSuffix),
+		Zoom:               po.ZoomFactor,
+		// Tab reaches every control, as desktop apps do, unless the app
+		// asked for Safari's behavior.
+		TabFocusesLinks:        !po.SafariTabFocus,
+		NoBackgroundThrottling: po.BackgroundThrottling == ThrottlingOff,
+		Autoplay:               po.Autoplay == AutoplayAllow,
+		HighRefreshRate:        po.HighRefreshRate,
+		SwipeNavigation:        po.SwipeNavigation,
+		PinchZoom:              po.PinchZoom,
+		ZoomControl:            po.ZoomControl,
+		Schemes:                appSchemes(),
+		Panel:                  o.Panel,
+		PictureInPicture:       po.PictureInPicture,
+		ConsumeActivationClick: o.ConsumeActivationClick,
+	}
+	if o.Panel {
+		p.Minimizable, p.Maximizable, p.Fullscreenable = false, false, false
+		p.AlwaysOnTop, p.SkipTaskbar = true, true
 	}
 	if p.Title == "" {
 		p.Title = App.Name()
@@ -435,17 +899,34 @@ func (w *Window) platformOptions(o *WindowOptions) *platform.WindowOptions {
 	}
 	if o.Parent != nil && o.Parent.native != nil {
 		p.Parent = o.Parent.native
+		if o.Parent.flyout != nil && p.Center {
+			p.Center = false
+			p.X, p.Y = overFlyout(o.Parent.native.Bounds(), platform.Size{Width: p.Width, Height: p.Height})
+		}
 	}
-	p.UserScripts = []platform.UserScript{{Source: bridge.Script(bridge.Config{
-		Platform: jsPlatform(),
-		WindowID: w.id,
-		Version:  Version,
-		Secret:   w.secret,
-	})}}
-	if po.PreloadScript != "" {
-		p.UserScripts = append(p.UserScripts, platform.UserScript{Source: po.PreloadScript})
+	w.runtimeName = po.RuntimeName
+	w.preload, w.preloadAllFrames = po.PreloadScript, po.PreloadAllFrames
+	if w.fit != nil {
+		w.fit.zoom = p.Zoom
 	}
+	p.UserScripts = w.pageScripts()
+	// Kept to replace the preferences' and the locale's (sendPreferences,
+	// pagesLocaleChanged).
+	w.userScripts = p.UserScripts
 	return p
+}
+
+// overFlyout returns where a window of size goes over a flyout at
+// bounds: centered on it, and moved into the work area of its display,
+// which a dialog wider than a flyout at the edge of the screen, as a
+// tray's, would cross.
+func overFlyout(bounds platform.Rect, size platform.Size) (x, y int) {
+	r := platform.Rect{X: bounds.X + (bounds.Width-size.Width)/2, Y: bounds.Y + (bounds.Height-size.Height)/2, Width: size.Width, Height: size.Height}
+	if wa := platform.WorkAreaFor(bounds, backend().Screen().Displays()); wa.Width > 0 && wa.Height > 0 {
+		r.X = max(min(r.X, wa.X+wa.Width-r.Width), wa.X)
+		r.Y = max(min(r.Y, wa.Y+wa.Height-r.Height), wa.Y)
+	}
+	return r.X, r.Y
 }
 
 func jsPlatform() string {
@@ -477,6 +958,32 @@ func FocusedWindow() *Window {
 	return windows.focused
 }
 
+// CurrentWindow returns the window whose native UI (WindowOptions.Content)
+// is running: the window whose view is being made, or whose event handler,
+// effect, timer, posted function or frame runs, as ui.Current finds its
+// context; a flyout's own window in a flyout. It is how a view, or a
+// component deep in one, finds the window it is in, to parent a dialog to
+// it or close it, whether or not the window is focused:
+//
+//	ui.Button("Close").OnClick(func() { mygo.CurrentWindow().Close() })
+//
+// Outside those, as on another goroutine or in a web page's bound methods,
+// it returns nil: a goroutine takes the window before it starts.
+func CurrentWindow() *Window {
+	if !isMainThread() {
+		return nil
+	}
+	current := surface.Current
+	if current == nil {
+		return nil
+	}
+	if conn := current(); conn != nil {
+		w, _ := conn.Window.(*Window)
+		return w
+	}
+	return nil
+}
+
 // WindowByID returns the window with the given id, or nil.
 func WindowByID(id int) *Window {
 	windows.Lock()
@@ -503,6 +1010,7 @@ func (w *Window) Parent() *Window { return w.parent }
 // has been destroyed.
 func (w *Window) do(fn func(n platform.Window)) {
 	onMain(func() {
+		w.settleShow()
 		if w.native != nil {
 			fn(w.native)
 		}
@@ -512,12 +1020,26 @@ func (w *Window) do(fn func(n platform.Window)) {
 // get is do for functions returning a value.
 func get[T any](w *Window, fn func(n platform.Window) T) T {
 	return onMainValue(func() T {
+		w.settleShow()
 		if w.native == nil {
 			var zero T
 			return zero
 		}
 		return fn(w.native)
 	})
+}
+
+// settleShow shows the window that NewWindow left to show on the main
+// loop's next turn, unless Show, ShowInactive or Hide came first: the
+// methods acting on the native window show it first, so that they find it
+// shown, as NewWindow returned it. Not from the first frame, drawn while
+// the window is hidden, whose view may call them (Title): the system may
+// draw a frame as the window shows, which would run within that one. Main
+// thread only.
+func (w *Window) settleShow() {
+	if w.showLater && !w.framing {
+		w.show()
+	}
 }
 
 // Close closes the window as if the user clicked its close button, so
@@ -529,13 +1051,42 @@ func (w *Window) close() bool {
 	if w.native == nil {
 		return true
 	}
-	e := &CloseEvent{Window: w}
+	e := &CloseEvent{Window: w, Quitting: App.quitting}
 	fire1(&w.onClose, e)
 	if e.prevented {
 		return false
 	}
 	w.destroy()
 	return true
+}
+
+// pageSessions are the sessions of the pages that use one other than
+// the default session (PageOptions.Session), while they do. Window has no
+// field of them: a type a Window's fields reach would keep its exported
+// methods in every app, as Window's own (the linker keeps those of the
+// types reflection may reach). Main thread only.
+var pageSessions map[*Window]*Session
+
+// joinSession records that the page uses s, which attach counted. Main
+// thread only.
+func (w *Window) joinSession(s *Session) {
+	if pageSessions == nil {
+		pageSessions = map[*Window]*Session{}
+	}
+	pageSessions[w] = s
+}
+
+// pageSession returns the session of the page, nil for the default one.
+// Main thread only.
+func (w *Window) pageSession() *Session { return pageSessions[w] }
+
+// detachSession lets the page's session go, whose store an ephemeral
+// session drops with its last page. Main thread only.
+func (w *Window) detachSession() {
+	if s := pageSessions[w]; s != nil {
+		delete(pageSessions, w)
+		s.detach()
+	}
 }
 
 // Destroy closes the window without emitting OnClose.
@@ -551,38 +1102,73 @@ func (w *Window) destroy() {
 }
 
 // Show shows and focuses the window.
-func (w *Window) Show() {
-	onMain(func() {
-		if w.native == nil {
-			return
-		}
-		visible := w.native.IsVisible()
-		w.native.Show()
-		w.shown = true
-		if !visible {
-			fire(&w.onShow)
-		}
-	})
+func (w *Window) Show() { onMain(w.show) }
+
+func (w *Window) show() {
+	if backgroundShow {
+		w.showInactive()
+		return
+	}
+	w.showLater = false
+	if w.native == nil {
+		return
+	}
+	visible := w.native.IsVisible()
+	if w.fitShow(visible); w.native == nil {
+		return // the frame it laid out closed it
+	}
+	w.native.Show()
+	w.shown = true
+	if !visible {
+		fire(&w.onShow)
+	}
 }
 
 // ShowInactive shows the window without focusing it.
-func (w *Window) ShowInactive() {
-	onMain(func() {
-		if w.native == nil {
-			return
-		}
-		visible := w.native.IsVisible()
-		w.native.ShowInactive()
-		w.shown = true
-		if !visible {
-			fire(&w.onShow)
-		}
-	})
+func (w *Window) ShowInactive() { onMain(w.showInactive) }
+
+func (w *Window) showInactive() {
+	w.showLater = false
+	if w.native == nil {
+		return
+	}
+	visible := w.native.IsVisible()
+	if w.fitShow(visible); w.native == nil {
+		return // the frame it laid out closed it
+	}
+	w.native.ShowInactive()
+	w.shown = true
+	if !w.focusKnown {
+		w.focusKnown = true
+		scheduleActive()
+	}
+	if !visible {
+		fire(&w.onShow)
+	}
 }
 
-// Hide hides the window.
+// backgroundShow tells that an app `mygo dev -background` launched
+// (devBackground) has not come to the front yet: its windows show without
+// the focus, those NewWindow shows and those the app shows itself, as one
+// made Hidden until OnReadyToShow, since Show would bring the app there,
+// until one of its windows takes the focus, as the user clicks it, or the
+// app becomes the active one. Main thread only.
+var backgroundShow = devBackground
+
+// fitShow sizes a hidden flyout of native UI that takes its content's
+// size to that content before it shows (fitContent.show). Main thread
+// only.
+func (w *Window) fitShow(visible bool) {
+	if f := w.fit; f != nil && f.show != nil && !visible {
+		f.show(w)
+	}
+}
+
+// Hide hides the window. Called right after NewWindow, it keeps a window
+// of native UI from showing at all.
 func (w *Window) Hide() {
 	onMain(func() {
+		w.showLater = false
 		if w.native == nil || !w.native.IsVisible() {
 			return
 		}
@@ -591,7 +1177,16 @@ func (w *Window) Hide() {
 	})
 }
 
-// IsVisible reports whether the window is shown.
+// IsPanel reports whether the window was created with
+// WindowOptions.Panel.
+func (w *Window) IsPanel() bool { return w.panel }
+
+// IsVisible reports whether the window is shown: Show or ShowInactive
+// (or WindowOptions) showed it and Hide did not hide it since. A
+// minimized window is still shown, on every platform, as is one on
+// another desktop or covered by other windows. To ask whether it is
+// minimized, use IsMinimized; whether any of a window of native UI shows
+// on screen, Context.WindowHidden in its view.
 func (w *Window) IsVisible() bool { return get(w, platform.Window.IsVisible) }
 
 // Focus focuses the window.
@@ -602,6 +1197,19 @@ func (w *Window) Blur() { w.do(platform.Window.Blur) }
 
 // IsFocused reports whether the window has keyboard focus.
 func (w *Window) IsFocused() bool { return get(w, platform.Window.IsFocused) }
+
+// CornerRadius returns the radius, in DIPs, that the window's corners are
+// rounded to on screen, for content inset from its edges to round its own
+// corners concentric with them: a card inset by d takes CornerRadius less
+// d. On macOS it is the window's WindowOptions.CornerRadius, or the one
+// the system draws the window with, which depends on the system
+// and the title bar (on macOS 26, 26 with TitleBarHiddenInset's toolbar
+// and 16 without one); on Windows 11, the 8 of its rounded windows. It is 0 where the corners are square (full screen, a maximized
+// window on Windows, Linux, browsers) or the system does not tell it: a
+// transparent frameless window on Windows 10 or Linux rounds its content's
+// corners itself, at its WindowOptions.CornerRadius, as the system keeps them
+// square.
+func (w *Window) CornerRadius() float64 { return get(w, platform.Window.CornerRadius) }
 
 // Minimize minimizes the window.
 func (w *Window) Minimize() { w.do(platform.Window.Minimize) }
@@ -650,11 +1258,68 @@ func (w *Window) Center() { w.do(platform.Window.Center) }
 
 // SetTitle sets the native window title.
 func (w *Window) SetTitle(title string) {
-	w.do(func(n platform.Window) { n.SetTitle(title) })
+	w.do(func(n platform.Window) {
+		w.title = title
+		w.applyTitle(n)
+	})
 }
 
-// Title returns the native window title.
-func (w *Window) Title() string { return get(w, platform.Window.Title) }
+// Title returns the window title, without the mark of an edited document
+// (see SetDocumentEdited).
+func (w *Window) Title() string {
+	return get(w, func(platform.Window) string { return w.title })
+}
+
+// SetRepresentedFile tells which file the window shows, "" for none. On
+// macOS the title bar shows its icon, which the user can drag, and
+// Command-clicking the title lists the folders it is in. Other platforms
+// show nothing. Documents (NewDocuments) set it for their windows.
+func (w *Window) SetRepresentedFile(path string) {
+	if path != "" {
+		if abs, err := filepath.Abs(path); err == nil {
+			path = abs
+		}
+	}
+	w.do(func(n platform.Window) {
+		w.representedFile = path
+		n.SetRepresentedFile(path)
+	})
+}
+
+// RepresentedFile returns the path SetRepresentedFile set.
+func (w *Window) RepresentedFile() string {
+	return onMainValue(func() string { return w.representedFile })
+}
+
+// SetDocumentEdited tells whether the window's document has unsaved
+// changes: a dot in the close button on macOS, and a "*" before the title
+// on Linux and Windows, as Notepad and gedit show it. Documents
+// (NewDocuments) set it for their windows.
+func (w *Window) SetDocumentEdited(edited bool) {
+	w.do(func(n platform.Window) {
+		if w.documentEdited == edited {
+			return
+		}
+		w.documentEdited = edited
+		n.SetDocumentEdited(edited)
+		w.applyTitle(n)
+	})
+}
+
+// IsDocumentEdited reports what SetDocumentEdited set.
+func (w *Window) IsDocumentEdited() bool {
+	return onMainValue(func() bool { return w.documentEdited })
+}
+
+// applyTitle gives the native window its title, marked when the document
+// is edited where the title bar has no other mark. Main thread only.
+func (w *Window) applyTitle(n platform.Window) {
+	title := w.title
+	if w.documentEdited && runtime.GOOS != "darwin" {
+		title = "*" + title
+	}
+	n.SetTitle(title)
+}
 
 // SetBounds moves and resizes the window.
 func (w *Window) SetBounds(r Rectangle) {
@@ -680,6 +1345,9 @@ func (w *Window) ContentBounds() Rectangle {
 // SetSize resizes the window.
 func (w *Window) SetSize(width, height int) {
 	w.do(func(n platform.Window) {
+		if w.setFlyoutSize(width, height) {
+			return
+		}
 		b := n.Bounds()
 		b.Width, b.Height = width, height
 		n.SetBounds(b)
@@ -692,16 +1360,27 @@ func (w *Window) Size() (width, height int) {
 	return b.Width, b.Height
 }
 
-// SetContentSize resizes the window so the page area has the given size.
+// SetContentSize resizes the window so the page area has the given size,
+// in the window's DIPs. A zoom does not change them: a page zoomed by z
+// (Page.SetZoomFactor), or native UI (ui's Context.SetZoom), lays out in
+// width/z × height/z of its own. Multiply a size the view needs by the
+// zoom:
+//
+//	z := c.Zoom() // in native UI; Page.ZoomFactor for a page
+//	win.SetContentSize(int(math.Ceil(float64(320*z))), int(math.Ceil(float64(400*z))))
 func (w *Window) SetContentSize(width, height int) {
 	w.do(func(n platform.Window) {
+		if w.setFlyoutSize(width, height) {
+			return
+		}
 		b := n.ContentBounds()
 		b.Width, b.Height = width, height
 		n.SetContentBounds(b)
 	})
 }
 
-// ContentSize returns the size of the page area.
+// ContentSize returns the size of the page area, in the window's DIPs:
+// a view zoomed by z sees it divided by z, as ui's Context.Size returns it.
 func (w *Window) ContentSize() (width, height int) {
 	b := w.ContentBounds()
 	return b.Width, b.Height
@@ -722,16 +1401,37 @@ func (w *Window) Position() (x, y int) {
 	return b.X, b.Y
 }
 
-// SetMinimumSize limits how small the window can be resized; 0 means no
-// limit.
+// SetMinimumSize limits how small the window can be resized, or its page
+// area with WindowOptions.UseContentSize; 0 means no limit. A window
+// smaller than that grows to it, its top-left corner staying put, unless
+// it is minimized, maximized or in full screen.
 func (w *Window) SetMinimumSize(width, height int) {
 	w.do(func(n platform.Window) { n.SetMinimumSize(platform.Size{Width: width, Height: height}) })
 }
 
-// SetMaximumSize limits how large the window can be resized; 0 means no
-// limit.
+// SetMaximumSize limits how large the window can be resized, as
+// SetMinimumSize does; 0 means no limit. A window larger than that shrinks
+// to it.
 func (w *Window) SetMaximumSize(width, height int) {
 	w.do(func(n platform.Window) { n.SetMaximumSize(platform.Size{Width: width, Height: height}) })
+}
+
+// SetAspectRatio keeps the window's content at a width/height ratio while
+// the user resizes it, as a video player keeps its picture's shape:
+//
+//	win.SetAspectRatio(16.0 / 9.0)
+//	win.SetAspectRatio(0) // free resizing again
+//
+// The ratio must be positive and finite; 0 removes the constraint. It
+// applies to interactive resizing only: SetBounds, maximizing and full
+// screen are not constrained. On Linux the window manager honors it on
+// X11; a Wayland compositor may not.
+func (w *Window) SetAspectRatio(ratio float64) {
+	// Validate in the caller's goroutine so mistakes point at the call.
+	if ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+		panic(fmt.Sprintf("mygo: SetAspectRatio: ratio must be positive and finite, or 0, got %v", ratio))
+	}
+	w.do(func(n platform.Window) { n.SetAspectRatio(ratio) })
 }
 
 // SetResizable sets whether the user can resize the window.
@@ -792,15 +1492,94 @@ func (w *Window) SetOpacity(v float64) {
 // Opacity returns the window opacity.
 func (w *Window) Opacity() float64 { return get(w, platform.Window.Opacity) }
 
-// SetHasShadow sets whether the window has a shadow.
+// SetHasShadow sets whether the window has a shadow. On Linux a window
+// keeps the shadow it was created with (DisableShadow).
 func (w *Window) SetHasShadow(v bool) { w.do(func(n platform.Window) { n.SetHasShadow(v) }) }
 
 // HasShadow reports whether the window has a shadow.
 func (w *Window) HasShadow() bool { return get(w, platform.Window.HasShadow) }
 
-// SetIgnoreMouseEvents makes the window transparent to mouse events.
+// SetIgnoreMouseEvents makes the window transparent to mouse events. It
+// wins over SetInputRegion.
 func (w *Window) SetIgnoreMouseEvents(v bool) {
 	w.do(func(n platform.Window) { n.SetIgnoreMouseEvents(v) })
+}
+
+// IgnoresMouseEvents reports whether the window lets the mouse through, as
+// SetIgnoreMouseEvents or WindowOptions.IgnoreMouseEvents made it. A
+// window with an input region (SetInputRegion) takes the mouse on a part
+// of it, and does not ignore it.
+func (w *Window) IgnoresMouseEvents() bool { return get(w, platform.Window.IgnoresMouseEvents) }
+
+// SetInputRegion limits the part of the window that takes the mouse to
+// rects, in DIPs from the top-left corner of its content: presses, moves
+// and the wheel elsewhere go through to what is behind the window, as
+// with SetIgnoreMouseEvents, another app's window or the desktop. It is
+// what a desktop pet needs, a frameless, transparent window always on
+// top: its character and speech bubble take clicks, and the rest of the
+// screen works as if the window were not there. Native UI's PassThrough
+// only lets the pointer through an element to the window's own content.
+//
+// nil gives the window all of it back, as it starts; an empty slice none
+// of it. Rectangles without area are dropped. Set the region again as
+// what takes clicks moves or changes size.
+//
+// On Linux, the window's input shape is the region (X11's SHAPE
+// extension, Wayland's input region). macOS and Windows shape no window's
+// input: the window takes the mouse or lets all of it through, switched
+// as the pointer comes into the region or leaves it, which macOS tells as
+// it moves and Windows is asked at each tick of its clock (15.6 ms) while
+// the window shows.
+// A button held keeps it as it is, so that a drag that started on the
+// character, as one moving the window, ends there; the release settles
+// it. In browsers it does nothing.
+func (w *Window) SetInputRegion(rects []Rectangle) {
+	var region []platform.Rect
+	if rects != nil {
+		region = make([]platform.Rect, 0, len(rects))
+		for _, r := range rects {
+			if r.Width > 0 && r.Height > 0 {
+				region = append(region, platform.Rect(r))
+			}
+		}
+	}
+	w.do(func(n platform.Window) {
+		if n, ok := n.(platform.InputRegionWindow); ok {
+			n.SetInputRegion(region)
+		}
+	})
+}
+
+// SetActiveAppearance keeps the window drawn as active, the key window of
+// the app in front, while it is not (macOS): its controls and material keep
+// their active look, as the clear Liquid Glass (VibrancyGlassClear) stays
+// clear in a panel floating over another app, which never is active and
+// whose glass the system would frost. It uses AppKit's private
+// _setForceMainAppearance:, which a later macOS may drop: the window then
+// looks as any other, but for its NSVisualEffectView material. Apps for
+// the Mac App Store should not call it. On every platform, its pages and
+// native UI stay active too (ui.Context.WindowActive).
+func (w *Window) SetActiveAppearance(v bool) {
+	w.do(func(n platform.Window) {
+		n.SetActiveAppearance(v)
+		w.keepActive = v
+		scheduleActive()
+	})
+}
+
+// SetWindowButtonsTheme draws the window controls of a window with a
+// hidden title bar (TitleBarStyle) for a light or a dark background,
+// whatever the app's appearance, for a page whose title bar differs from
+// it, as a dark view under the controls of a light app: ThemeDark draws
+// light glyphs, ThemeLight dark ones, and ThemeSystem follows the app's
+// appearance again (Theme.SetSource). The page's prefers-color-scheme and
+// the menus keep the app's. Windows only: the traffic lights of macOS and
+// GTK's title buttons on Linux keep the app's appearance.
+func (w *Window) SetWindowButtonsTheme(s ThemeSource) {
+	if s == "" {
+		s = ThemeSystem
+	}
+	w.do(func(n platform.Window) { n.SetWindowButtonsTheme(string(s)) })
 }
 
 // SetContentProtection keeps the window content out of screenshots and
@@ -816,6 +1595,22 @@ func (w *Window) SetVibrancy(v Vibrancy) {
 	w.do(func(n platform.Window) { n.SetVibrancy(string(v)) })
 	// Native UI looks again whether the material shows.
 	w.Invalidate()
+}
+
+// SetVibrancyTint tints the window's material, in the syntax of
+// BackgroundColor, or "" to remove the tint. Only macOS 26's Liquid Glass
+// takes one; other materials and platforms ignore it. See
+// WindowOptions.VibrancyTint.
+func (w *Window) SetVibrancyTint(color string) error {
+	tint, err := backgroundOption(color)
+	if err != nil {
+		return err
+	}
+	w.do(func(n platform.Window) {
+		w.vibrancyTint = tint
+		n.SetVibrancyTint(w.vibrancyTintColor())
+	})
+	return nil
 }
 
 // ProgressState is the state of a progress bar; see ProgressBar.
@@ -874,7 +1669,10 @@ func (w *Window) SetSkipTaskbar(v bool) {
 }
 
 // SetVisibleOnAllWorkspaces shows the window on every workspace (macOS
-// Spaces, Linux virtual desktops), or on the current one only.
+// Spaces, Linux virtual desktops), or on the current one only. On macOS it
+// also shows over other apps in full screen, even with DisableFullScreen,
+// if the app is an accessory (ActivationPolicyAccessory, Dock.Hide): macOS
+// shows no windows of regular apps there.
 func (w *Window) SetVisibleOnAllWorkspaces(v bool) {
 	w.do(func(n platform.Window) { n.SetVisibleOnAllWorkspaces(v) })
 }
@@ -885,6 +1683,81 @@ func (w *Window) SetVisibleOnAllWorkspaces(v bool) {
 func (w *Window) SetIcon(png []byte) error {
 	var err error
 	w.do(func(n platform.Window) { err = n.SetIcon(png) })
+	return err
+}
+
+// ThumbButton is a button of the window's thumbnail toolbar, the row of
+// small buttons Windows shows under a taskbar button's live preview. See
+// SetThumbBar.
+type ThumbButton struct {
+	// Icon is a PNG image for the button. On updates, nil keeps the
+	// button's existing icon.
+	Icon []byte
+	// ToolTip names the button for the user.
+	ToolTip string
+	// Disabled grays the button out; Hidden keeps it out of the toolbar.
+	Disabled bool
+	Hidden   bool
+	// Click is called on the main thread when the user clicks the button.
+	Click func(b *ThumbButton, win *Window)
+}
+
+// SetThumbBar sets the window's thumbnail toolbar (Windows):
+//
+//	win.SetThumbBar([]mygo.ThumbButton{
+//	    {Icon: back, ToolTip: "Back", Click: goBack},
+//	    {Icon: play, ToolTip: "Play", Click: play},
+//	})
+//
+// The first call fixes the buttons' count and order; later calls update
+// their icons (passing new PNGs, or nil to keep them),
+// tooltips, Disabled and Hidden state, and replace their Click functions.
+// The toolbar takes one to 7 buttons, and a later call that changes their
+// number fails with an error. A button's Click runs on the main thread.
+// Elsewhere SetThumbBar returns errors.ErrUnsupported.
+func (w *Window) SetThumbBar(buttons []ThumbButton) error {
+	if len(buttons) == 0 {
+		return errors.New("mygo: a thumbnail toolbar takes one or more buttons")
+	}
+	if len(buttons) > 7 {
+		return errors.New("mygo: a thumbnail toolbar takes at most 7 buttons")
+	}
+	var err error
+	w.do(func(n platform.Window) {
+		tb, ok := n.(platform.ThumbBarWindow)
+		if !ok {
+			err = platform.ErrUnsupported
+			return
+		}
+		// Link the backend hook on the main thread: WndProc and applyTaskbar
+		// read these vars on that thread.
+		linkThumbBars()
+		updating := len(w.thumbBar) != 0
+		if updating && len(buttons) != len(w.thumbBar) {
+			err = errors.New("mygo: the buttons of a thumbnail toolbar cannot change once they are set")
+			return
+		}
+		// The shell reports a click by the button's position.
+		updated := make([]ThumbButton, len(buttons))
+		native := make([]platform.ThumbButton, len(buttons))
+		for i, b := range buttons {
+			switch {
+			case len(b.Icon) > 0:
+				b.Icon = slices.Clone(b.Icon)
+			case updating:
+				b.Icon = w.thumbBar[i].Icon
+			default:
+				err = errors.New("mygo: a thumbnail toolbar button needs an icon")
+				return
+			}
+			updated[i] = b
+			native[i] = platform.ThumbButton{Icon: b.Icon, ToolTip: b.ToolTip,
+				Disabled: b.Disabled, Hidden: b.Hidden}
+		}
+		if err = tb.SetThumbBar(native); err == nil {
+			w.thumbBar = updated
+		}
+	})
 	return err
 }
 
@@ -914,16 +1787,20 @@ func (w *Window) NativeHandle() uintptr { return get(w, platform.Window.Handle) 
 // "/settings?tab=1", is a page of the app's frontend: the dev server at
 // devUrl during `mygo dev`, the frontend built into the app otherwise (see
 // SetFrontend). Besides http(s) URLs, schemes registered with
-// Protocol.Handle can be used.
+// protocol.Handle (package protocol) can be used.
 func (p *Page) LoadURL(rawURL string) error {
-	if p.w.content != nil {
+	if p.w.content {
 		return errNoPage
 	}
 	resolved, err := resolveURL(rawURL)
 	if err != nil {
 		return err
 	}
-	p.w.page(func(n platform.Window) { n.LoadURL(resolved) })
+	p.w.page(func(n platform.Window) {
+		p.w.html = nil
+		p.w.loads++
+		n.LoadURL(resolved)
+	})
 	return nil
 }
 
@@ -931,14 +1808,18 @@ func (p *Page) LoadURL(rawURL string) error {
 // working directory, then against the directory of the executable (and the
 // Resources directory of a macOS app bundle).
 func (p *Page) LoadFile(path string) error {
-	if p.w.content != nil {
+	if p.w.content {
 		return errNoPage
 	}
 	abs, err := resolveFile(path)
 	if err != nil {
 		return err
 	}
-	p.w.page(func(n platform.Window) { n.LoadFile(abs, filepath.Dir(abs)) })
+	p.w.page(func(n platform.Window) {
+		p.w.html = nil
+		p.w.loads++
+		n.LoadFile(abs, filepath.Dir(abs))
+	})
 	return nil
 }
 
@@ -968,14 +1849,14 @@ func resolveFile(path string) (string, error) {
 // isTrusted reports whether a page at rawURL may call bound methods.
 func (w *Window) isTrusted(rawURL string) bool {
 	u, err := url.Parse(rawURL)
-	if err != nil {
+	if err != nil || w.untrusted {
 		return false
 	}
 	scheme := strings.ToLower(u.Scheme)
 	switch {
 	case scheme == "about" || scheme == "file" || scheme == frontendScheme:
 		return true
-	case Protocol.IsHandled(scheme):
+	case isHandled(scheme):
 		return true
 	}
 	origin := scheme + "://" + strings.ToLower(u.Host)
@@ -997,16 +1878,49 @@ func (w *Window) isTrusted(rawURL string) bool {
 }
 
 // LoadHTML loads an HTML string. Relative URLs in it resolve against
-// baseURL, which may be empty.
+// baseURL, which may be empty, and the page is at baseURL, or about:blank.
+// Reloading the page, with Reload or from the page, loads html again.
 func (p *Page) LoadHTML(html, baseURL string) {
-	p.w.page(func(n platform.Window) { n.LoadHTML(html, baseURL) })
+	p.w.page(func(n platform.Window) { p.w.loadHTML(n, html, baseURL) })
+}
+
+// htmlDocument is a document LoadHTML loaded.
+type htmlDocument struct {
+	html, baseURL string
+	// shown is set once the page committed it.
+	shown bool
+}
+
+// loadHTML loads html into the page and remembers it for its reloads: web
+// views reload the page's URL instead, the base URL or a blank page. Main
+// thread only.
+func (w *Window) loadHTML(n platform.Window, html, baseURL string) {
+	w.html = &htmlDocument{html: html, baseURL: baseURL}
+	w.loads++
+	n.LoadHTML(html, baseURL)
+}
+
+// isAt reports whether url, which the page committed, is the document's,
+// fragments aside.
+func (d *htmlDocument) isAt(url string) bool {
+	base := d.baseURL
+	if base == "" {
+		base = "about:blank"
+	}
+	trim := func(u string) string {
+		u, _, _ = strings.Cut(u, "#")
+		return strings.TrimSuffix(u, "/")
+	}
+	return trim(url) == trim(base)
 }
 
 // Reload reloads the page.
-func (p *Page) Reload() { p.w.page(func(n platform.Window) { n.Reload(false) }) }
+func (p *Page) Reload() { p.w.page(func(n platform.Window) { p.w.loads++; n.Reload(false) }) }
 
 // ReloadIgnoringCache reloads the page bypassing the cache.
-func (p *Page) ReloadIgnoringCache() { p.w.page(func(n platform.Window) { n.Reload(true) }) }
+func (p *Page) ReloadIgnoringCache() {
+	p.w.page(func(n platform.Window) { p.w.loads++; n.Reload(true) })
+}
 
 // Stop stops loading the page.
 func (p *Page) Stop() { p.w.page(platform.Window.StopLoading) }
@@ -1036,7 +1950,7 @@ func (p *Page) SetZoomFactor(f float64) {
 	}
 	p.w.page(func(n platform.Window) {
 		n.SetZoom(f)
-		p.w.sendTitleBar() // the controls take other CSS pixels
+		p.w.zoomChanged()
 	})
 }
 
@@ -1048,6 +1962,61 @@ func (p *Page) SetUserAgent(ua string) { p.w.page(func(n platform.Window) { n.Se
 
 // UserAgent returns the user agent of the page.
 func (p *Page) UserAgent() string { return pageGet(p.w, platform.Window.UserAgent) }
+
+// NativeHandle returns the native web view showing the page: WKWebView*
+// on macOS, WebKitWebView* on Linux and ICoreWebView2* on Windows; 0 for
+// a window showing native UI, after the window closed, on phones and in
+// browsers. It reaches what MyGo doesn't wrap, as WebView2's
+// CallDevToolsProtocolMethod. The object stays MyGo's: use it on the main
+// thread (RunOnMain), don't release it, and don't keep it past the
+// window's close.
+func (p *Page) NativeHandle() uintptr {
+	if runtime.GOOS == "ios" || runtime.GOOS == "android" {
+		return 0 // the host's web view, which Go code can't reach
+	}
+	return pageGet(p.w, platform.Window.WebViewHandle)
+}
+
+// ProcessID returns the ID of the operating system's process that runs
+// the page, 0 when it is unknown: before the web view started one, after
+// the window closed, for a window showing native UI, and on Linux. Which
+// process it is depends on the platform:
+//
+//   - macOS: the page's web content process (WebKit's
+//     com.apple.WebKit.WebContent), from WebKit's private
+//     -[WKWebView _webProcessIdentifier]; 0 when WebKit doesn't answer it.
+//     WebKit may give a page another process as it navigates to another
+//     site or after its process crashed, so ask again rather than keep it.
+//   - Windows: WebView2's browser process (msedgewebview2.exe), the
+//     parent of the page's renderer and other processes, which the app's
+//     web views share (ICoreWebView2::get_BrowserProcessId).
+//   - Linux: always 0, WebKitGTK has no API for the web process of a page.
+func (p *Page) ProcessID() int { return pageGet(p.w, platform.Window.ProcessID) }
+
+// GPUProcessID returns the ID of the operating system's process that does
+// the page's graphics and media, which on macOS is where its sound comes
+// out (to capture it with a Core Audio process tap, for instance), 0 when
+// it is unknown: before the web view started one, after the window
+// closed, for a window showing native UI, and on Linux and in browsers.
+// Which process it is depends on the platform:
+//
+//   - macOS: WebKit's GPU process (com.apple.WebKit.GPU), which plays the
+//     page's audio and video, from WebKit's private
+//     -[WKWebView _gpuProcessIdentifier]; 0 when WebKit doesn't answer it
+//     or hasn't started the process yet, which it does once a page first
+//     needs it, to play media or draw with the GPU.
+//   - Windows: WebView2's GPU process (msedgewebview2.exe
+//     --type=gpu-process), a child of ProcessID's browser process, from
+//     ICoreWebView2Environment8's GetProcessInfos; 0 on runtimes without
+//     it. Sound on Windows comes out of WebView2's audio service, a
+//     utility process, not this one: capture the tree of ProcessID's
+//     process for it.
+//   - Linux: always 0, WebKitGTK has no API for its GPU process.
+//
+// The app's web views may share the process. It gets a new ID each time
+// the app runs and whenever the web view starts it again, after it
+// crashed or exited, so ask again rather than keep it.
+func (p *Page) GPUProcessID() int { return pageGet(p.w, platform.Window.GPUProcessID) }
 
 // OpenDevTools opens the web inspector (unless disabled with
 // PageOptions.DevTools).
@@ -1074,23 +2043,36 @@ func (p *Page) ToggleDevTools() {
 func (p *Page) Print() { p.w.page(platform.Window.Print) }
 
 // CapturePage returns a PNG screenshot of the visible page. For a window
-// showing Content it renders the content as it is.
+// showing Content it renders the content as it is. It returns an error if
+// the window closes before the screenshot is ready.
 func (w *Window) CapturePage() ([]byte, error) {
-	if w.content != nil {
+	if w.content {
 		return w.captureContent()
 	}
 	type result struct {
 		png []byte
 		err error
 	}
-	ch := make(chan result, 1)
+	// Closing and a late native reply may both answer before await resumes.
+	ch := make(chan result, 2)
+	ran := false
+	var off func()
 	w.do(func(n platform.Window) {
+		ran = true
+		if nativeCalls.stopped {
+			deliver(ch, result{err: errLoopStopped})
+			return
+		}
+		off = w.onClosed.add(func() { deliver(ch, result{err: errDestroyed}) }, false)
 		n.CapturePage(func(png []byte, err error) { deliver(ch, result{png, err}) })
 	})
-	if w.IsDestroyed() {
+	if !ran {
 		return nil, errDestroyed
 	}
 	r := await(ch)
+	if off != nil {
+		off()
+	}
 	return r.png, r.err
 }
 
@@ -1110,7 +2092,10 @@ var errNoPage = errors.New("mygo: the window shows Content, not a web page")
 //
 //	n, err := win.Page().Eval("const items = document.querySelectorAll('li'); return items.length")
 //
-// Eval is not subject to the page's Content Security Policy.
+// Eval is not subject to the page's Content Security Policy. It returns an
+// error when the page navigates away (a load, a reload, a change of
+// location), the window closes or the app quits before the page answers.
+// history.pushState and a new fragment stay in the page.
 func (p *Page) Eval(code string) (any, error) {
 	return p.EvalContext(context.Background(), code)
 }
@@ -1122,7 +2107,7 @@ func (p *Page) EvalContext(ctx context.Context, code string) (any, error) {
 		return nil, err
 	}
 	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
+	if err := decodeResult(raw, &v); err != nil {
 		return nil, err
 	}
 	return v, nil
@@ -1143,7 +2128,7 @@ func EvalAs[T any](p *Page, code string) (T, error) {
 	if err != nil || len(raw) == 0 {
 		return v, err
 	}
-	err = json.Unmarshal(raw, &v)
+	err = decodeResult(raw, &v)
 	return v, err
 }
 
@@ -1154,108 +2139,236 @@ type EvalError struct {
 
 func (e *EvalError) Error() string { return "mygo: javascript error: " + e.Message }
 
-const (
-	// The expression form: compile errors mean code is not an expression.
-	evalExpr = "try{return JSON.stringify({ok:true,v:await(\n%s\n)})}catch(e){return JSON.stringify({ok:false,e:String(e&&e.message||e)})}"
-	// The statement form runs code as a function body.
-	evalBody = "try{return JSON.stringify({ok:true,v:await(async()=>{\n%s\n})()})}catch(e){return JSON.stringify({ok:false,e:String(e&&e.message||e)})}"
-)
-
-// eval returns the JSON result of code, which shares the memory of the
-// page's answer.
-func (w *Window) eval(ctx context.Context, code string) (jsontext.Value, error) {
-	if w.content != nil {
-		return nil, errNoPage
-	}
-	type result struct {
-		raw string
-		err error
-	}
-	// Both the cancellation and the page may answer; the first one counts
-	// and the other must not block.
-	ch := make(chan result, 2)
-	stop := context.AfterFunc(ctx, func() { deliver(ch, result{err: ctx.Err()}) })
-	defer stop()
-
-	ran := false
-	w.do(func(n platform.Window) {
-		ran = true
-		expr := strings.TrimRight(code, " \t\r\n;")
-		n.CallAsyncFunction(fmt.Sprintf(evalExpr, expr), func(res string, err error) {
-			if err == nil {
-				deliver(ch, result{raw: res})
-				return
-			}
-			if !strings.HasPrefix(err.Error(), "SyntaxError") {
-				// It may have run (and then the page navigated or
-				// crashed): running it again could run it twice.
-				deliver(ch, result{err: err})
-				return
-			}
-			// Not an expression: run it as a function body instead. The
-			// first attempt failed to compile, so nothing ran twice.
-			onMain(func() {
-				if w.native == nil {
-					deliver(ch, result{err: errDestroyed})
-					return
-				}
-				w.native.CallAsyncFunction(fmt.Sprintf(evalBody, code), func(res string, err error) {
-					deliver(ch, result{raw: res, err: err})
-				})
-			})
-		})
-	})
-	if !ran {
-		return nil, errDestroyed
-	}
-	r := await(ch)
-	if r.err != nil {
-		return nil, r.err
-	}
-	var out struct {
-		OK bool     `json:"ok"`
-		V  rawValue `json:"v"`
-		E  string   `json:"e"`
-	}
-	if err := json.Unmarshal(stringBytes(r.raw), &out); err != nil {
-		return nil, fmt.Errorf("mygo: unexpected eval result %q: %w", r.raw, err)
-	}
-	if !out.OK {
-		return nil, &EvalError{Message: out.E}
-	}
-	return jsontext.Value(out.V), nil
-}
-
 // SetWindowOpenHandler decides what happens on window.open() and clicks on
 // target="_blank" links. The handler returns the options of the window to
 // open, or nil to deny the request. Without a handler, http(s) URLs open in
 // the default browser and everything else is denied.
+// WindowOpenRequest.UserInitiated tells the windows a user opened from
+// the pop-ups a script opened on its own.
 //
-// On macOS the new page keeps its relation to the opener (window.opener).
-// On Linux it opens as an independent page, because WebKitGTK would share
-// the opener's script message routing with a related page.
+// On macOS and Windows the new page keeps its relation to the opener
+// (window.opener). On Linux it opens as an independent page, because
+// WebKitGTK would share the opener's script message routing with a
+// related page.
 func (p *Page) SetWindowOpenHandler(fn func(req WindowOpenRequest) *WindowOptions) {
 	p.w.mu.Lock()
 	p.w.openHandler = fn
 	p.w.mu.Unlock()
 }
 
-// pageContext returns the context of the current page. It is canceled when
-// the page navigates away or the window is destroyed.
-func (w *Window) pageContext() context.Context { return w.link.context() }
-
-// enqueue schedules a message for the page (see pageLink.enqueue).
-func (w *Window) enqueue(msg message, event bool) {
-	if w.content != nil {
-		return
+// resetPage starts a new page context; the previous one is canceled.
+func (w *Window) resetPage() {
+	ctx := context.WithValue(context.WithValue(context.Background(), callerKey{}, w.top()), pageKey{}, w.pg)
+	ctx, cancel := context.WithCancel(ctx)
+	w.mu.Lock()
+	prev := w.pageCancel
+	w.pageCtx, w.pageCancel = ctx, cancel
+	w.channels = nil // they close with the previous page's context
+	w.closedEarly = nil
+	w.sourceStates = nil // they close with the previous page's context
+	w.cancels = nil
+	w.ran = nil
+	w.canceledEarly = nil
+	w.mu.Unlock()
+	if prev != nil {
+		prev()
 	}
-	w.link.enqueue(msg, event)
 }
 
-func (w *Window) flush() { w.link.flush() }
+// pageCancel is a call of a page that the page may cancel. A call with no
+// cancel left is one that ran and is over: it is kept, so a cancel that
+// comes after the reply left for the page finds it here.
+type pageCancel struct {
+	token  string
+	cancel context.CancelFunc
+}
+
+// maxCanceledEarly bounds the calls a page may cancel before their calls
+// made them.
+const maxCanceledEarly = 1024
+
+// maxRan bounds the calls of a page that are remembered as run. A cancel
+// reaches the page's window within a reply's journey of the call it gives
+// up, so the ids of the calls that ran lately are enough.
+const maxRan = 1024
+
+// addCancel remembers the cancel of a call of the current page, so that
+// the page may cancel it with a signal. A cancel that came before the
+// call was made, as of a page aborting what it just started, cancels it
+// here and now.
+func (w *Window) addCancel(id int64, token string, cancel context.CancelFunc) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.cancels == nil {
+		w.cancels = map[int64]pageCancel{}
+	}
+	w.cancels[id] = pageCancel{token: token, cancel: cancel}
+	if tok, ok := w.canceledEarly[id]; ok && tok == token {
+		delete(w.canceledEarly, id)
+		cancel()
+	}
+}
+
+// removeCancel ends the call of the page with the id: its cancel is of no
+// use now, and a cancel that came before the call made it is dropped with
+// it. The id stays as one that ran, so a cancel that comes after the reply
+// left for the page finds it here and is dropped, rather than waiting in
+// canceledEarly until the page reloads: a page that lives long would fill
+// it, and its early cancels would be forgotten. The ids of the calls that
+// ran go oldest first, as a cancel for a call that ended longer ago than
+// a reply's journey would have come by now.
+func (w *Window) removeCancel(id int64, token string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	c, ok := w.cancels[id]
+	if !ok || c.token != token {
+		// The page reloaded or navigated while the call ran: the call is
+		// of no page's business now, and the id may be the one of a call
+		// of the page that loaded since.
+		return
+	}
+	delete(w.canceledEarly, id)
+	w.cancels[id] = pageCancel{token: token}
+	w.ran = append(w.ran, id)
+	for len(w.ran) > maxRan {
+		old := w.ran[0]
+		w.ran = w.ran[1:]
+		if c, ok := w.cancels[old]; ok && c.cancel == nil {
+			delete(w.cancels, old)
+		}
+	}
+}
+
+// cancelCall cancels the call of the page with the id, if the page may
+// cancel it: the method's context is canceled, and its reply is of no
+// use to the page, which gave it up. Calls make their cancels on
+// goroutines of their own, so the page may cancel one before its call
+// made it, e.g. by aborting a request right after starting it: the call
+// is then canceled as soon as it makes it.
+func (w *Window) cancelCall(id int64, token string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	c, ok := w.cancels[id]
+	if !ok {
+		if len(w.canceledEarly) < maxCanceledEarly {
+			if w.canceledEarly == nil {
+				w.canceledEarly = map[int64]string{}
+			}
+			w.canceledEarly[id] = token
+		}
+		return
+	}
+	if c.token != token {
+		return // another page's call
+	}
+	if c.cancel == nil {
+		return // the call ran and is over: keep its tombstone for the next late cancel
+	}
+	// The call is given up but may still run: a cancel sent again, as a
+	// redelivered batch does, finds it given up, and removeCancel
+	// remembers it as run when it ends.
+	w.cancels[id] = pageCancel{token: token}
+	c.cancel()
+}
+
+// pageContext returns the context of the current page. It is canceled when
+// the page navigates away or the window is destroyed.
+func (w *Window) pageContext() context.Context {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.pageCtx
+}
+
+// message is a message for the page: a JSON object, in parts that are
+// joined when it is sent, so that an encoded value, which can be large, is
+// not copied into it.
+type message struct {
+	head, value, tail []byte
+}
+
+func (m message) len() int { return len(m.head) + len(m.value) + len(m.tail) }
+
+func (m message) appendTo(b []byte) []byte {
+	return append(append(append(b, m.head...), m.value...), m.tail...)
+}
+
+// maxHeldEvents bounds the events kept for a page that never becomes ready
+// (e.g. an image or a failed load).
+const maxHeldEvents = 1024
+
+// enqueue schedules a message for the page. Messages are batched into a
+// single script evaluation per main loop iteration. Events are held until
+// the DOM of the page is ready; replies to calls are sent right away since
+// the page is waiting for them.
+func (w *Window) enqueue(msg message, event bool) {
+	if w.content {
+		return
+	}
+	w.outMu.Lock()
+	if event && !w.domReady {
+		if len(w.held) == maxHeldEvents {
+			w.held = w.held[1:]
+		}
+		w.held = append(w.held, msg)
+		w.outMu.Unlock()
+		return
+	}
+	w.outbox = append(w.outbox, msg)
+	schedule := !w.flushing
+	w.flushing = true
+	w.outMu.Unlock()
+	if schedule {
+		postMain(w.flush)
+	}
+}
+
+func (w *Window) flush() {
+	w.outMu.Lock()
+	msgs := w.outbox
+	w.outbox = nil
+	w.flushing = false
+	w.outMu.Unlock()
+	if (w.native == nil && w.pageSink == nil) || len(msgs) == 0 {
+		return
+	}
+	size := 64
+	for _, m := range msgs {
+		size += m.len() + 1
+	}
+	js := make([]byte, 0, size)
+	// A script shaped like a.b(JSON) runs without being compiled: WebKit's
+	// JavaScriptCore parses the value as JSON unless the inspector is on,
+	// several times faster. Pages without the runtime only throw.
+	js = append(js, "__mygo.receive(["...)
+	for i, m := range msgs {
+		if i > 0 {
+			js = append(js, ',')
+		}
+		js = m.appendTo(js)
+	}
+	js = append(js, "])"...)
+	// js is not used again, so the script can share its memory.
+	script := unsafe.String(unsafe.SliceData(js), len(js))
+	if w.native == nil {
+		w.pageSink(script)
+		return
+	}
+	w.native.Eval(script)
+}
+
+// releaseHeld records that the page's DOM is ready: the events held for
+// it go with the next flush.
+func (w *Window) releaseHeld() {
+	w.outMu.Lock()
+	w.domReady = true
+	w.outbox = append(w.outbox, w.held...)
+	w.held = nil
+	w.outMu.Unlock()
+}
 
 // OnClose is called when the window is about to close. Call
-// e.PreventDefault to keep it open.
+// e.PreventDefault to keep it open, except when the OS ends the session
+// (see Application.OnBeforeQuit): the window closes then all the same.
 func (w *Window) OnClose(fn func(e *CloseEvent)) (off func()) { return w.onClose.add(fn, false) }
 
 // OnClosed is called after the window has been closed.
@@ -1275,8 +2388,10 @@ func (w *Window) OnHide(fn func()) (off func()) { return w.onHide.add(fn, false)
 
 // OnReadyToShow is called once, when the first page is ready to be
 // displayed. Create the window with Hidden and call Show here to avoid a
-// visual flash. A window showing Content is ready once it drew its first
-// frame, which a hidden window may not draw until shown.
+// visual flash. A page that failed to load makes the window ready too,
+// unless an OnDidFailLoad listener loaded another, which the window then
+// waits for. A window showing Content is ready once it drew its first
+// frame, which a hidden window draws while hidden.
 func (w *Window) OnReadyToShow(fn func()) (off func()) { return w.onReadyToShow.add(fn, false) }
 
 // OnResize is called after the window was resized.
@@ -1370,7 +2485,7 @@ func (w *Window) readyToShow() {
 type windowHandler struct{ w *Window }
 
 func (h *windowHandler) ShouldClose() bool {
-	e := &CloseEvent{Window: h.w}
+	e := &CloseEvent{Window: h.w, Quitting: App.quitting}
 	fire1(&h.w.onClose, e)
 	if !e.prevented {
 		h.w.closeState()
@@ -1383,10 +2498,13 @@ func (h *windowHandler) Closed() {
 	if w.native == nil {
 		return
 	}
+	stopDownloads(w)
 	w.cancelDataDrag()
+	w.destroyWebViews()
 	w.detachContent()
 	w.native = nil
 	w.destroyed.Store(true)
+	w.detachSession()
 
 	windows.Lock()
 	for i, x := range windows.list {
@@ -1397,6 +2515,7 @@ func (h *windowHandler) Closed() {
 	}
 	if windows.focused == w {
 		windows.focused = nil
+		scheduleActive()
 	}
 	children := []*Window{}
 	for _, x := range windows.list {
@@ -1413,7 +2532,10 @@ func (h *windowHandler) Closed() {
 		c.destroy()
 	}
 	closingParents--
-	w.link.end()
+	w.mu.Lock()
+	cancel := w.pageCancel
+	w.mu.Unlock()
+	cancel()
 
 	fire(&w.onClosed)
 	if closingParents == 0 && len(Windows()) == 0 {
@@ -1426,9 +2548,13 @@ func (h *windowHandler) Closed() {
 var closingParents int
 
 func (h *windowHandler) Focused() {
+	backgroundShow = false
 	windows.Lock()
 	windows.focused = h.w
 	windows.Unlock()
+	focusCount++
+	h.w.focusKnown, h.w.focusedAt = true, focusCount
+	scheduleActive()
 	fire(&h.w.onFocus)
 }
 
@@ -1438,6 +2564,7 @@ func (h *windowHandler) Blurred() {
 		windows.focused = nil
 	}
 	windows.Unlock()
+	scheduleActive()
 	fire(&h.w.onBlur)
 }
 
@@ -1447,8 +2574,20 @@ func (h *windowHandler) MenuItemClicked(id int) {
 	}
 }
 
-func (h *windowHandler) Resized()           { h.w.stateChanged(); fire(&h.w.onResize) }
-func (h *windowHandler) Moved()             { h.w.stateChanged(); fire(&h.w.onMove) }
+// ThumbButtonClicked runs the Click of the thumbnail toolbar button at id,
+// the position SetThumbBar gave it. The shell only reports clicks of
+// buttons that are shown and enabled, and the toolbar's size keeps the
+// slice's, so the check is for the cross-layer id alone.
+func (h *windowHandler) ThumbButtonClicked(id int) {
+	if h.w.native != nil && id >= 0 && id < len(h.w.thumbBar) {
+		if b := &h.w.thumbBar[id]; b.Click != nil {
+			b.Click(b, h.w)
+		}
+	}
+}
+
+func (h *windowHandler) Resized()           { h.w.stateChanged(); h.w.placeFlyouts(); fire(&h.w.onResize) }
+func (h *windowHandler) Moved()             { h.w.stateChanged(); h.w.placeFlyouts(); fire(&h.w.onMove) }
 func (h *windowHandler) Minimized()         { h.w.stateChanged(); fire(&h.w.onMinimize) }
 func (h *windowHandler) Restored()          { h.w.stateChanged(); fire(&h.w.onRestore) }
 func (h *windowHandler) Maximized()         { h.w.stateChanged(); fire(&h.w.onMaximize) }
@@ -1462,24 +2601,23 @@ func (h *windowHandler) TitleBarChanged() {
 	}
 }
 
-// sendTitleBar tells the page of a window with a hidden title bar the room
-// its controls take. The backend's script tells the first page at document
-// start; this keeps the current page, and later ones, up to date. Main
-// thread only.
-func (w *Window) sendTitleBar() {
-	if w.content != nil || !w.hiddenTitleBar || w.native == nil {
-		return
-	}
-	if msg, err := encodeEvent(bridge.TitleBarEvent, bridge.NewTitleBar(w.native.TitleBar(), w.native.Zoom())); err == nil {
-		w.enqueue(msg, true)
-	}
-}
-
 func (h *windowHandler) Message(msg string) { h.w.handleMessage(msg) }
 
 func (h *windowHandler) WillNavigate(nav platform.Navigation) bool {
-	if !nav.IsMainFrame || nav.IsReload {
+	if doc := h.w.html; nav.IsMainFrame && nav.Reload && doc != nil && doc.shown {
+		// The reload of a document LoadHTML loaded loads it again.
+		postMain(func() {
+			if w := h.w; w.html == doc && w.native != nil {
+				w.loadHTML(w.native, doc.html, doc.baseURL)
+			}
+		})
+		return false
+	}
+	if !nav.IsMainFrame || nav.Unasked {
 		return true
+	}
+	if h.w.untrusted && h.w.onWillNavigate.len() == 0 {
+		return pageOrigin(nav.URL) == h.w.origin
 	}
 	e := &NavigateEvent{URL: nav.URL, UserInitiated: nav.UserInitiated}
 	fire1(&h.w.onWillNavigate, e)
@@ -1488,20 +2626,61 @@ func (h *windowHandler) WillNavigate(nav platform.Navigation) bool {
 
 func (h *windowHandler) NavigationStarted(string) {}
 
+// pageOrigin returns the origin of a page at rawURL, as scheme://host,
+// that of the page that made it for a blob: URL.
+func pageOrigin(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	if strings.EqualFold(u.Scheme, "blob") {
+		if u, err = url.Parse(u.Opaque); err != nil {
+			return ""
+		}
+	}
+	return strings.ToLower(u.Scheme + "://" + u.Host)
+}
+
 func (h *windowHandler) NavigationCommitted(url string) {
+	if doc := h.w.html; doc != nil {
+		switch {
+		case doc.shown:
+			h.w.html = nil // another document replaced it
+		case doc.isAt(url):
+			doc.shown = true
+		}
+	}
 	h.w.trusted = h.w.isTrusted(url)
-	h.w.link.reset()
+	if h.w.untrusted {
+		h.w.origin = pageOrigin(url)
+	}
+	h.w.outMu.Lock()
+	h.w.domReady = false
+	h.w.outMu.Unlock()
+	h.w.resetPage()
+	h.w.contextTarget = nil
+	h.w.themeColorPending = true
 	fire1(&h.w.onDidNavigate, url)
 }
 
 func (h *windowHandler) LoadFinished() {
+	h.w.themeColorSettled()
 	fire(&h.w.onDidFinishLoad)
 	// Pages without the bridge (e.g. images) never report DOM ready.
 	h.w.readyToShow()
 }
 
 func (h *windowHandler) LoadFailed(url string, code int, desc string) {
+	h.w.themeColorSettled()
+	loads := h.w.loads
 	fire1(&h.w.onDidFailLoad, &LoadError{URL: url, Code: code, Description: desc})
+	// A page that failed to load never reports DOM ready, and its load
+	// never finishes: a window shown from OnReadyToShow would stay hidden
+	// for good. A listener that loaded another page instead, as one of
+	// the app's saying what went wrong, leaves the window to that page.
+	if h.w.loads == loads {
+		h.w.readyToShow()
+	}
 }
 
 func (h *windowHandler) TitleChanged(title string) {
@@ -1511,7 +2690,8 @@ func (h *windowHandler) TitleChanged(title string) {
 	e := &TitleEvent{Title: title}
 	fire1(&h.w.onPageTitleUpdated, e)
 	if !e.prevented && h.w.native != nil {
-		h.w.native.SetTitle(title)
+		h.w.title = title
+		h.w.applyTitle(h.w.native)
 	}
 }
 
@@ -1519,10 +2699,15 @@ func (h *windowHandler) NewWindow(req platform.NewWindowRequest) platform.Window
 	h.w.mu.Lock()
 	handler := h.w.openHandler
 	h.w.mu.Unlock()
-	r := WindowOpenRequest{URL: req.URL, FrameName: req.FrameName, Width: req.Width, Height: req.Height}
+	r := WindowOpenRequest{URL: req.URL, FrameName: req.FrameName, Width: req.Width, Height: req.Height, UserInitiated: req.UserInitiated}
 	if handler == nil {
+		if h.w.untrusted {
+			return nil
+		}
 		if u, err := url.Parse(req.URL); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-			go Shell.OpenExternal(req.URL)
+			// Pass only the URL to the goroutine. Capturing Shell here
+			// keeps its entire method table in every app.
+			go func(url string) { Shell.OpenExternal(url) }(req.URL)
 		}
 		return nil
 	}
@@ -1534,56 +2719,49 @@ func (h *windowHandler) NewWindow(req platform.NewWindowRequest) platform.Window
 	if o.Width == 0 && req.Width > 0 {
 		o.Width, o.Height = req.Width, req.Height
 	}
-	// The webview loads the URL itself.
+	// The webview loads the URL itself, in the opener's session.
 	o.URL = ""
+	o.Page.Session = h.w.pageSession()
 	bg, err := backgroundOption(o.BackgroundColor)
 	if err != nil {
 		log.Printf("mygo: window open handler: %v", err)
 	}
-	child := newWindow(o, bg, req.Native)
+	tint, err := backgroundOption(o.VibrancyTint)
+	if err != nil {
+		log.Printf("mygo: window open handler: %v", err)
+	}
+	child := newWindow(o, bg, tint, req.Native, nil)
 	return child.native
 }
 
-func (h *windowHandler) ClosedByPage() { h.w.close() }
+func (h *windowHandler) ClosedByPage() {
+	if h.w.host == nil { // a web view's page does not close its window
+		h.w.close()
+	}
+}
 
 func (h *windowHandler) RenderProcessGone(reason string) { fire1(&h.w.onRenderGone, reason) }
 
-func (h *windowHandler) SchemeRequest(req *platform.SchemeRequest) {
-	Protocol.serve(h.w, req)
-}
-
-// handleMessage routes a message posted by the page bridge. It runs on the
-// main thread.
-func (w *Window) handleMessage(msg string) {
-	msg, ok := strings.CutPrefix(msg, w.secret)
-	if !ok {
-		return // not from the bridge
-	}
-	var m linkMessage
-	if w.link.receive(msg, w.trusted, &m) {
+func (h *windowHandler) AudibleChanged(audible bool) {
+	if audible == h.w.audible {
 		return
 	}
-	switch m.T {
-	case "dom-ready":
-		w.link.ready()
-		// The script at document start may tell a later page the room of
-		// the controls before a change.
-		w.sendTitleBar()
-		w.flush()
-		fire(&w.onDOMReady)
-		w.readyToShow()
-	case "drag":
-		if w.native != nil {
-			w.native.StartDrag()
-		}
-	case "dblclick":
-		if w.native != nil {
-			w.native.TitleBarDoubleClicked()
-		}
-	case "drop":
-		if w.native != nil {
-			w.filesDropped(w.native.DroppedFiles(), int(m.X), int(m.Y))
-		}
+	h.w.audible = audible
+	fire1(&h.w.onAudibleChanged, audible)
+}
+
+// ZoomChanged tells the page and its window of a zoom the user chose, as
+// SetZoomFactor does of the app's.
+func (h *windowHandler) ZoomChanged() { h.w.zoomChanged() }
+
+func (h *windowHandler) CaptureStateChanged(kind platform.CaptureKind, state platform.CaptureState) {
+	k := CaptureKind(kind)
+	if !k.valid() || state == h.w.capture[k] {
+		return
+	}
+	h.w.capture[k] = state
+	for _, fn := range h.w.onCaptureStateChanged.snapshot() {
+		fn(k, CaptureState(state))
 	}
 }
 
@@ -1593,7 +2771,12 @@ func (w *Window) filesDropped(paths []string, x, y int) {
 	if len(paths) == 0 {
 		return
 	}
-	fire1(&w.onFileDrop, &FileDropEvent{Paths: paths, X: x, Y: y})
+	if n, ok := w.native.(*webViewNative); ok {
+		// Where the web view shows in its window, scaled as it shows.
+		sx, sy := cmp.Or(n.scaleX, 1), cmp.Or(n.scaleY, 1)
+		x, y = int(n.frame.X+float64(x)*sx), int(n.frame.Y+float64(y)*sy)
+	}
+	fire1(&w.top().onFileDrop, &FileDropEvent{Paths: paths, X: x, Y: y})
 	// Local paths are none of other pages' business.
 	if w.trusted {
 		if msg, err := encodeEvent(fileDropEvent, FileDropEvent{Paths: paths, X: x, Y: y}); err == nil {

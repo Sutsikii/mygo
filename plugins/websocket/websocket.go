@@ -28,11 +28,13 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/netproxy"
 )
 
 // Options configure the plugin.
 type Options struct {
-	// Client makes the opening handshakes; nil means http.DefaultClient.
+	// Client makes the opening handshakes; nil means a client of
+	// netproxy.Transport(), which follows the system's proxy settings.
 	// Its Timeout and CheckRedirect are ignored: connections last, and
 	// redirects fail them, as in browsers.
 	Client *http.Client
@@ -42,8 +44,9 @@ type Options struct {
 	// MaxMessageSize is the most bytes a received message may have, 64 MiB
 	// when zero. A bigger message fails the connection.
 	MaxMessageSize int64
-	// CloseTimeout is how long a connection closed by the page waits for
-	// the server to finish the closing handshake, 5 seconds when zero.
+	// CloseTimeout is how long a connection that sends a close frame waits
+	// for the server to read it and, when the page closed first, to finish
+	// the closing handshake, 5 seconds when zero.
 	CloseTimeout time.Duration
 }
 
@@ -53,7 +56,7 @@ var Plugin = New(Options{})
 // New returns the plugin with options.
 func New(opts Options) mygo.Plugin {
 	if opts.Client == nil {
-		opts.Client = http.DefaultClient
+		opts.Client = &http.Client{Transport: netproxy.Transport()}
 	}
 	if opts.MaxMessageSize <= 0 {
 		opts.MaxMessageSize = 64 << 20
@@ -70,10 +73,11 @@ type service struct {
 	conns map[key]*conn
 }
 
-// key identifies a connection: the page chooses ids for its window.
+// key identifies a connection: the page (a *mygo.Page) chooses ids for
+// itself. A window may show several pages: those of its web views.
 type key struct {
-	window int
-	id     string
+	page any
+	id   string
 }
 
 type connectOptions struct {
@@ -108,17 +112,17 @@ type message struct {
 // Connect opens the connection and streams its events to the page until
 // it closes.
 func (s *service) Connect(ctx context.Context, opts connectOptions, events *mygo.Channel[event]) {
-	s.connect(ctx, mygo.CallerWindow(ctx).ID(), opts, events.Send)
+	s.connect(ctx, mygo.CallerPage(ctx), opts, events.Send)
 }
 
 // Send sends the seq-th message of the page on the connection id, after
 // those before it.
 func (s *service) Send(ctx context.Context, id string, seq int64, m message) error {
-	return s.send(mygo.CallerWindow(ctx).ID(), id, seq, m)
+	return s.send(mygo.CallerPage(ctx), id, seq, m)
 }
 
-func (s *service) connect(ctx context.Context, window int, opts connectOptions, send func(event) error) {
-	k := key{window, opts.ID}
+func (s *service) connect(ctx context.Context, page any, opts connectOptions, send func(event) error) {
+	k := key{page, opts.ID}
 	c, protocol, err := dial(ctx, s.opts.Client, opts.URL, opts.Protocols, opts.Headers, s.opts.Allow, s.opts.MaxMessageSize)
 	if err == nil {
 		s.mu.Lock()
@@ -156,7 +160,7 @@ func (s *service) connect(ctx context.Context, window int, opts connectOptions, 
 		if err != nil {
 			ev := event{Type: "close", Code: closeAbnormal}
 			if f, ok := errors.AsType[*failure](err); ok {
-				c.writeClose(f.code, "")
+				c.close(f.code, "", s.opts.CloseTimeout)
 				ev.Error = err.Error()
 			} else if !c.closing() {
 				// Not the server missing the closing handshake the page
@@ -174,12 +178,12 @@ func (s *service) connect(ctx context.Context, window int, opts connectOptions, 
 		case opClose:
 			code, reason, perr := parseClose(data)
 			if perr != nil {
-				c.writeClose(perr.(*failure).code, "")
+				c.close(perr.(*failure).code, "", s.opts.CloseTimeout)
 				send(event{Type: "close", Code: closeAbnormal, Error: perr.Error()})
 				return
 			}
 			// Echo the code, unless the page closed first.
-			c.writeClose(code, "")
+			c.close(code, "", s.opts.CloseTimeout)
 			send(event{Type: "close", Code: code, Reason: reason, Clean: true})
 			return
 		}
@@ -189,9 +193,9 @@ func (s *service) connect(ctx context.Context, window int, opts connectOptions, 
 	}
 }
 
-func (s *service) send(window int, id string, seq int64, m message) error {
+func (s *service) send(page any, id string, seq int64, m message) error {
 	s.mu.Lock()
-	c := s.conns[key{window, id}]
+	c := s.conns[key{page, id}]
 	s.mu.Unlock()
 	if c == nil {
 		return errClosed

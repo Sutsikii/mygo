@@ -72,30 +72,51 @@ const (
 	// Radii are the shadow's box, already offset and spread, Blur its blur
 	// radius and Color its color. Unless Cast is empty, the shadow shows
 	// only outside it, the box casting the shadow, as CSS's box-shadow
-	// does.
+	// does. An Inset shadow shows only inside Cast instead, where Rect,
+	// the hole it leaves, blurred, does not cover it, as CSS's box-shadow:
+	// inset does; Rect may then be empty, which leaves no hole.
 	OpShadow
 	// OpGlyphs paints Scene.Glyphs[Start:End]. With a gradient Paint, its
 	// mask glyphs take the gradient from Color to Color2, times Opacity,
 	// instead of their own colors.
 	OpGlyphs
 	// OpImage paints Src of Image into Rect, clipped to Radii, with
-	// Opacity, in shades of gray if Grayscale.
+	// Opacity, in shades of gray if Grayscale, tinted by Color unless it
+	// is zero (its pixels times its straight color and alpha). A negative
+	// Src.W or Src.H flips the image along that axis, Src.X or Src.Y then
+	// being its right or bottom edge; nothing outside Src shows.
 	OpImage
 	// OpPushClip clips the following ops to Rect with Radii, intersected
-	// with the clip in effect, until the matching OpPopClip.
+	// with the clip in effect, until the matching OpPopClip. Unless
+	// PaintSolid, the alpha of its Paint, a gradient of Color and Color2
+	// or of Stops as an OpFill's, masks what it clips too, as CSS's
+	// mask-image does; so does, with Image, the alpha of Image's Src
+	// drawn over Rect, as OpImage draws it: a coverage mask, as a path's
+	// (ClipShape.Masks).
 	OpPushClip
 	// OpPopClip restores the clip in effect before the matching OpPushClip.
 	OpPopClip
 	// OpEffect paints the rounded rectangle Rect with Radii with an effect,
 	// Scene.Effects[Start]: shaders of a package outside the renderers (see
-	// Effect), with Opacity.
+	// Effect), with Opacity; or, for a shader's effect, mask glyphs, which
+	// Rect then holds (EffectOp.Glyphs).
 	OpEffect
+	// OpHole makes the rounded rectangle Rect with Radii transparent,
+	// within the clip: what the ops before it painted there is gone, and
+	// what the window shows under the frame, as a web view, shows through.
+	// The ops after it paint over it as over any transparent pixels. Below
+	// full Opacity, what the ops before it painted fades by Opacity
+	// instead, so what shows through blends over it.
+	OpHole
 )
 
 // Op is one drawing operation. Which fields matter depends on Kind.
 type Op struct {
 	Kind Kind
 	Rect Rect
+	// Transform maps this operation's geometry to frame pixels. Clips
+	// retain the transform with which they were pushed.
+	Transform Affine
 	// Radii are the corner radii: top-left, top-right, bottom-right and
 	// bottom-left.
 	Radii [4]float32
@@ -125,17 +146,34 @@ type Op struct {
 	Border      [4]float32
 	BorderColor Color
 	Dashed      bool
+	// BorderPaint paints an OpFill's border with Paint, its gradient of
+	// stops (Paint.HasStops), times BorderColor (opaque white for the
+	// gradient as it is), and its inside with plain Color.
+	BorderPaint bool
 
+	// Inset makes an OpShadow an inner shadow.
+	Inset bool
+	// Blur is an OpShadow's blur, and an OpImage's: the standard deviation
+	// of a Gaussian blur of the image's Src, in its pixels, before it is
+	// drawn, transparent beyond Src, as CSS's filter: blur() is. Large
+	// blurs are computed at a fraction of the size, as backdrops' are
+	// (BackdropOf).
 	Blur float32
 	// Cast is the box casting an OpShadow, with CastRadii.
 	Cast      Rect
 	CastRadii [4]float32
 
 	Start, End int32
+	// Stops are a gradient's colors with stops (PaintLinearStops and the
+	// others), Scene.Stops[Stops[0]:Stops[1]].
+	Stops [2]int32
 
 	Image     *Image
 	Src       Rect
 	Grayscale bool
+	// Pixelated samples an OpImage's nearest pixel, as pixel art draws,
+	// where it would interpolate between pixels.
+	Pixelated bool
 	// Opacity multiplies the op's colors; 0 means 1.
 	Opacity float32
 }
@@ -156,7 +194,40 @@ const (
 	// unit vector across the stripes, their width and their period, from
 	// the top-left corner of Rect.
 	PaintStripes
+	// PaintLinearStops is a linear gradient of the op's Stops, from
+	// (Gradient[0], Gradient[1]) at 0 to (Gradient[2], Gradient[3]) at 1,
+	// mixed in sRGB; PaintLinearStopsOklab mixes them in Oklab.
+	PaintLinearStops
+	PaintLinearStopsOklab
+	// PaintConic is a conic gradient of the op's Stops around
+	// (Gradient[0], Gradient[1]), from 0 at the angle Gradient[2], in
+	// radians clockwise from upwards, to 1 a turn later, mixed in sRGB, as
+	// CSS's conic-gradient() is; PaintConicOklab mixes them in Oklab.
+	PaintConic
+	PaintConicOklab
+	// PaintRadial is a radial gradient of the op's Stops from (Gradient[0],
+	// Gradient[1]) at 0 to a circle of radius Gradient[2] around it at 1,
+	// mixed in sRGB, as CSS's radial-gradient() is; PaintRadialOklab mixes
+	// them in Oklab.
+	PaintRadial
+	PaintRadialOklab
 )
+
+// Stop is a color of a gradient with stops (Op.Stops), at a place along
+// it from 0 to 1. A gradient shows its first color before its first stop
+// and its last after its last, and mixes premultiplied colors between, as
+// CSS does; stops in order, at most MaxStops of them.
+type Stop struct {
+	Color Color
+	At    float32
+}
+
+// MaxStops is how many stops a gradient has at most, which the shaders
+// loop through.
+const MaxStops = 32
+
+// HasStops reports whether paint takes its colors from the op's Stops.
+func (p Paint) HasStops() bool { return p >= PaintLinearStops && p <= PaintRadialOklab }
 
 // Uniform returns the widths of a border as wide on every side.
 func Uniform(w float32) [4]float32 { return [4]float32{w, w, w, w} }
@@ -181,6 +252,8 @@ func InnerRadii(r Rect, radii, w [4]float32) (Rect, [4]float32) {
 
 // Glyph is a glyph mask or color glyph copied from an atlas into a frame.
 type Glyph struct {
+	// Transform is applied before its Op's transform, for inline text.
+	Transform Affine
 	// X, Y, W and H place the glyph's bitmap, in device pixels.
 	X, Y, W, H float32
 	// U, V, UW and VH are the bitmap's rectangle in its atlas.
@@ -201,6 +274,11 @@ type Glyph struct {
 	// take half more contrast whatever their color (see TextCoverage), as
 	// Direct2D gives them.
 	Thin bool
+	// Shape glyphs are masks of shapes, such as filled or stroked paths
+	// and SVG icons: their coverage is geometric, the same on every
+	// platform, and takes no text correction (TextParams), as Direct2D
+	// fills geometry.
+	Shape bool
 }
 
 // TextParams corrects the coverage of mask and subpixel glyphs for the
@@ -214,6 +292,15 @@ type TextParams struct {
 	// that of subpixel glyphs, the more the darker their color: DirectWrite's
 	// grayscale enhanced contrast and enhanced contrast.
 	Contrast, SubpixelContrast float32
+}
+
+// Of returns the parameters that correct g's coverage: t, or none for a
+// shape (Glyph.Shape).
+func (t TextParams) Of(g *Glyph) TextParams {
+	if g.Shape {
+		return TextParams{}
+	}
+	return t
 }
 
 // GammaRatios returns Direct2D's alpha correction ratios for text blended
@@ -269,15 +356,27 @@ func SubpixelCoverage(a, c [3]float32, contrast, boost float32, g [4]float32) [3
 // Scene is a frame's display list.
 type Scene struct {
 	// Width and Height of the frame in device pixels; Scale is how many
-	// device pixels a DIP is (0 for 1).
+	// device pixels a DIP is (0 for 1). Zoom is how much of Scale the
+	// content's zoom makes (0 for 1): the screen's own scale is
+	// Scale/Zoom.
 	Width, Height int
-	Scale         float32
+	Scale, Zoom   float32
 	// Clear is the color the frame starts with.
-	Clear  Color
-	Ops    []Op
-	Glyphs []Glyph
+	Clear Color
+	// Background is the opaque color the content fills the window with,
+	// or transparent: what the window shows where no frame of its size
+	// shows yet, as while it grows. It draws nothing in the frame.
+	Background Color
+	Ops        []Op
+	Glyphs     []Glyph
+	// Stops holds the stops of gradients (Op.Stops).
+	Stops []Stop
 	// Effects holds the effects of OpEffect operations.
 	Effects []EffectOp
+	// Words holds the words of the effects' uniforms (EffectOp.Uniforms
+	// and WideUniforms), which the frame's painter allocates from
+	// (Painter.EffectWords), kept from frame to frame.
+	Words []uint32
 	// Wide holds the colors outside the sRGB gamut of ops and glyphs (see
 	// Op.Wide), and those of the parameters of effects, which no op points
 	// at. Without any, the scene draws the same on every renderer.
@@ -288,19 +387,142 @@ type Scene struct {
 	// premultiplied RGBA bitmaps such as emoji, and the coverage of
 	// subpixel glyphs.
 	MaskAtlas, ColorAtlas *Atlas
+	// Canvases are the canvases (NewCanvas) drawn anew for this frame,
+	// which renderers draw before it, whether it shows them or not, while
+	// the atlases their glyphs point at hold them: a renderer that draws
+	// one later, as one that has not its texture, needs its scene to keep
+	// them (Own).
+	Canvases []*Image
+	// Drawn, unless zero, is the part of a canvas's frame its content
+	// takes, from the top left corner, as an effect's layer made larger
+	// than its content: backdrops end at its edge (BackdropOf), as at the
+	// edge of a canvas of its size, and nothing is drawn beyond it.
+	Drawn image.Point
+	// Frame, unless zero, tells this scene's content from every other
+	// scene's. KeptFrom, unless zero, is the Frame of the scene painted
+	// before it, Kept the runs of its ops copied from that scene's
+	// unchanged, but for where in this scene's lists their glyphs,
+	// stops, effects and wide colors are: what a painter that keeps its
+	// scenes knows, which a Differ compared with that scene trusts rather
+	// than compare the ops again (Differ.Diff).
+	Frame, KeptFrom uint64
+	Kept            []KeptRun
+	keptSpare       []KeptRun // KeepSame's
+}
+
+// KeptRun is a run of the ops of a scene copied from the one painted
+// before it (Scene.Kept): ops At to At+N of the scene, From to From+N of
+// the other.
+type KeptRun struct{ At, From, N int32 }
+
+var lastFrame atomic.Uint64
+
+// NewFrame returns a Frame no scene had (Scene.Frame).
+func NewFrame() uint64 { return lastFrame.Add(1) }
+
+// Keep notes that ops at to at+n of s are ops from to from+n of the scene
+// painted before it, unchanged (Scene.Kept), joining the run before when
+// it continues it.
+func (s *Scene) Keep(at, from, n int32) {
+	if n <= 0 {
+		return
+	}
+	if k := len(s.Kept); k > 0 {
+		r := &s.Kept[k-1]
+		if r.At+r.N == at && r.From+r.N == from {
+			r.N += n
+			return
+		}
+	}
+	s.Kept = append(s.Kept, KeptRun{at, from, n})
+}
+
+// Unkeep forgets the runs of ops from at on (Scene.Kept), as their ops
+// change after they were copied.
+func (s *Scene) Unkeep(at int32) {
+	for len(s.Kept) > 0 {
+		r := &s.Kept[len(s.Kept)-1]
+		if r.At >= at {
+			s.Kept = s.Kept[:len(s.Kept)-1]
+			continue
+		}
+		if r.At+r.N > at {
+			r.N = at - r.At
+		}
+		return
+	}
+}
+
+// BackdropOf is BackdropOf in s, a frame of w×h pixels, ending at the edge
+// of the part Drawn says.
+func (s *Scene) BackdropOf(r Rect, blur float32, w, h int) Backdrop {
+	if s.Drawn != (image.Point{}) {
+		w, h = min(w, s.Drawn.X), min(h, s.Drawn.Y)
+	}
+	return BackdropOf(r, blur, w, h)
+}
+
+// EachCanvas calls fn with the canvases the scene draws anew or shows,
+// each once, those a canvas shows before it.
+func (s *Scene) EachCanvas(fn func(*Image)) {
+	seen := map[*Image]bool{}
+	var visit func(c *Image)
+	visit = func(c *Image) {
+		if c == nil || c.Scene == nil || seen[c] {
+			return
+		}
+		seen[c] = true
+		c.Scene.eachShown(visit)
+		fn(c)
+	}
+	for _, c := range s.Canvases {
+		visit(c)
+	}
+	s.eachShown(visit)
+}
+
+// eachShown calls fn with the canvases the scene's images show, and its
+// shaders read.
+func (s *Scene) eachShown(fn func(*Image)) {
+	for i := range s.Ops {
+		if op := &s.Ops[i]; op.Kind == OpImage && op.Image != nil && op.Image.Scene != nil {
+			fn(op.Image)
+		}
+	}
+	for i := range s.Effects {
+		for _, img := range s.Effects[i].Images {
+			if img != nil && img.Scene != nil {
+				fn(img)
+			}
+		}
+	}
 }
 
 // Reset empties the scene for another frame, keeping its storage.
 func (s *Scene) Reset(width, height int, color Color) {
 	s.Width, s.Height, s.Clear = width, height, color
+	s.Drawn = image.Point{}
 	// Ops and effects can keep images and effect resources alive beyond
-	// the end of the shorter list the next frame paints.
-	clear(s.Ops)
+	// the end of the shorter list the next frame paints. An op's Image is
+	// its one pointer (TestOpPointers): let go of rather than all of the
+	// ops cleared, most of which hold none, and which the next frame
+	// paints over.
+	for i := range s.Ops {
+		if s.Ops[i].Image != nil {
+			s.Ops[i].Image = nil
+		}
+	}
 	s.Ops = s.Ops[:0]
 	s.Glyphs = s.Glyphs[:0]
+	s.Stops = s.Stops[:0]
 	clear(s.Effects)
 	s.Effects = s.Effects[:0]
 	s.Wide = s.Wide[:0]
+	s.Words = s.Words[:0]
+	clear(s.Canvases)
+	s.Canvases = s.Canvases[:0]
+	s.Frame, s.KeptFrom = 0, 0
+	s.Kept = s.Kept[:0]
 }
 
 var lastImageID atomic.Uint64
@@ -314,6 +536,63 @@ type Image struct {
 	// 4*W bytes.
 	W, H int
 	Pix  []byte
+	// Scene, in a canvas (NewCanvas), is what the image shows: renderers
+	// draw it into the image's texture whenever the version changes,
+	// rather than upload Pix, which the CPU renderer draws it into, and
+	// PixVersion is the version Pix holds.
+	Scene      *Scene
+	PixVersion uint64
+	// Transient marks a canvas drawn anew in every frame that shows it,
+	// as an element's effect layer: renderers free its texture once
+	// frames stop drawing it, rather than once it is collected, which
+	// the little memory it takes of Go's heap may put off for minutes.
+	Transient bool
+	// Restore re-creates Pix when a renderer needs the pixels after an
+	// owner dropped them, to upload or to draw them again, and Dropped
+	// runs after a renderer uploaded them, to drop them again. Both are
+	// nil for images that keep their pixels.
+	Restore func() []byte
+	Dropped func()
+	// GPU, for an image something draws on the GPU (native.Texture),
+	// gives GPU renderers a texture of their own showing its pixels with
+	// no copy, which they make again as Version changes. A renderer it
+	// gives none, as the CPU renderer, draws the pixels Restore reads. An
+	// interface its owner implements, so that renderers link no code of
+	// it.
+	GPU GPUSource
+	// Surface, unless nil, is a frame of video that renderers sample where
+	// a decoder left it, rather than upload Pix (see Surface); Restore
+	// converts it for those that need Pix.
+	Surface *Surface
+}
+
+// GPUSource gives renderers a texture showing an image that something
+// draws on the GPU (Image.GPU).
+type GPUSource interface {
+	// GPUTexture returns a new texture of device, of the API api, that
+	// shows the image's pixels now, which the renderer owns, or 0 where it
+	// has none for api: the renderer then draws the image's pixels.
+	GPUTexture(api GPUAPI, device uintptr) uintptr
+}
+
+// GPUAPI names the API of a GPU renderer, for a GPUSource.
+type GPUAPI uint8
+
+const (
+	// Metal: device is an id<MTLDevice>, the texture an id<MTLTexture>.
+	Metal GPUAPI = iota + 1
+	// Direct3D11: device is an ID3D11Device*, the texture an
+	// ID3D11ShaderResourceView*.
+	Direct3D11
+	// OpenGL: device is 0, in the renderer's context; the texture is a
+	// texture name.
+	OpenGL
+)
+
+// NewCanvas returns a w×h image that renderers draw from a scene of its
+// own, cleared to transparent: render to texture.
+func NewCanvas(w, h int) *Image {
+	return &Image{id: lastImageID.Add(1), version: 1, W: w, H: h, Scene: &Scene{Width: w, Height: h, Scale: 1}}
 }
 
 // NewImage converts img to a premultiplied RGBA bitmap.
@@ -340,6 +619,46 @@ func (m *Image) Version() uint64 { return m.version }
 
 // Changed records that Pix was modified.
 func (m *Image) Changed() { m.version++ }
+
+// Pixels returns the pixels a renderer uploads or draws, re-creating them
+// from Restore when an owner dropped them. The pixels stay then, until
+// the owner drops them again or a renderer's upload does (Uploaded).
+func (m *Image) Pixels() []byte {
+	if m.Pix == nil && m.Restore != nil {
+		m.Pix = m.Restore()
+	}
+	return m.Pix
+}
+
+// Uploaded tells that a renderer uploaded the pixels, which an owner may
+// drop again.
+func (m *Image) Uploaded() {
+	if m.Dropped != nil {
+		m.Dropped()
+	}
+}
+
+// Resize keeps the image's texture-cache identity while changing its size.
+// Renderers replace the backing texture on a size change, so an animated
+// clip does not leave a new texture in the cache on every frame.
+//
+// It reuses the pixels' memory where they fit, unless they take up less
+// than a quarter of it: an image that shrank much doesn't keep its
+// largest size, as a clip mask that turned would (#1407).
+func (m *Image) Resize(w, h int) {
+	m.W, m.H = w, h
+	n := 4 * w * h
+	switch {
+	case m.Scene != nil && m.Pix == nil:
+		// A canvas no renderer drew in memory: its pixels are made when
+		// one does.
+	case cap(m.Pix) >= n && n >= cap(m.Pix)/4:
+		m.Pix = m.Pix[:n]
+	default:
+		m.Pix = make([]byte, n)
+	}
+	m.Changed()
+}
 
 // FitRadii scales corner radii down so that adjacent ones fit along each
 // side of r, as CSS does; renderers apply it before drawing.

@@ -10,7 +10,9 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -26,6 +28,12 @@ const resourcesDir = "resources"
 
 // bundleIcon is the file name of the icon in Contents/Resources.
 const bundleIcon = "AppIcon.icns"
+
+// bundleIconName is the name of the app icon in the asset catalog.
+const bundleIconName = "AppIcon"
+
+// bundleCatalog is the file name of the asset catalog in Contents/Resources.
+const bundleCatalog = "Assets.car"
 
 // Platform directories are named after a system MyGo builds apps for,
 // alone or with an architecture: darwin, linux-arm64, windows-amd64.
@@ -54,7 +62,7 @@ func platformDir(name string) (goos, goarch string, ok bool) {
 // directories named like theirs, which would ship to every platform.
 var (
 	osAliases   = map[string]string{"darwin": "darwin", "macos": "darwin", "mac": "darwin", "osx": "darwin", "linux": "linux", "windows": "windows", "win": "windows", "win32": "windows", "win64": "windows"}
-	archAliases = map[string]string{"x64": "amd64", "x86_64": "amd64", "aarch64": "arm64", "x86": "386", "ia32": "386", "i386": "386", "i686": "386"}
+	archAliases = map[string]string{"x64": "amd64", "x86_64": "amd64", "aarch64": "arm64", "loongarch64": "loong64", "x86": "386", "ia32": "386", "i386": "386", "i686": "386"}
 )
 
 // platformDirTypo returns the platform directory that name, an entry of the
@@ -93,6 +101,83 @@ type resource struct {
 	// lipo is the x86_64 half of a universal binary whose arm64 half is
 	// src.
 	lipo string
+	// filter leaves out what src holds that the app does not ship, when
+	// src is in the resources directory.
+	filter *resourceFilter
+}
+
+// resourceFilter tells which files of the resources directory the app
+// leaves out: Go source files, which only builds read (such as a package
+// that embeds files beside it with //go:embed), and the paths that match
+// the patterns of resourcesExclude, relative to the directory. Listed
+// resources ship whole.
+type resourceFilter struct {
+	dir      string // the resources directory
+	patterns []string
+}
+
+func (c *Config) resourceFilter() *resourceFilter {
+	return &resourceFilter{dir: c.path(resourcesDir), patterns: c.ResourcesExclude}
+}
+
+// excludes reports whether the file or directory at path, in the
+// resources directory, is left out of the app, with all it holds. Paths
+// outside the directory never are.
+func (f *resourceFilter) excludes(path string, dir bool) bool {
+	if f == nil {
+		return false
+	}
+	rel, err := filepath.Rel(f.dir, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	rel = filepath.ToSlash(rel)
+	if !dir && filepath.Ext(rel) == ".go" {
+		return true
+	}
+	return slices.ContainsFunc(f.patterns, func(p string) bool { return matchPattern(p, rel) })
+}
+
+// matchPattern reports whether name, a slash path, matches pattern, whose
+// segments match those of name as path.Match matches them, but **, which
+// matches any number of segments, none included.
+func matchPattern(pattern, name string) bool {
+	return matchSegments(strings.Split(pattern, "/"), strings.Split(name, "/"))
+}
+
+func matchSegments(pattern, name []string) bool {
+	for len(pattern) > 0 {
+		if pattern[0] == "**" {
+			for i := range len(name) + 1 {
+				if matchSegments(pattern[1:], name[i:]) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(name) == 0 {
+			return false
+		}
+		if ok, _ := path.Match(pattern[0], name[0]); !ok {
+			return false
+		}
+		pattern, name = pattern[1:], name[1:]
+	}
+	return len(name) == 0
+}
+
+// validPattern reports whether p is a pattern of resourcesExclude:
+// segments that path.Match takes, or **, between single slashes.
+func validPattern(p string) bool {
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, `\`) {
+			return false
+		}
+		if _, err := path.Match(seg, ""); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // resources lists what the app for goos/goarch ships with: the entries of
@@ -101,7 +186,8 @@ type resource struct {
 // of the configuration under their base names. For darwin/universal, the
 // contents of darwin-arm64 and darwin-amd64 also merge, into one tree for
 // both architectures (see merger.combine). Names starting with a dot are
-// left out of directories. Installed paths must be unique, ignoring case
+// left out of directories, and so is what the resource filter excludes
+// from the resources directory. Installed paths must be unique, ignoring case
 // as macOS and Windows do, and top-level names must differ from reserved,
 // the files the packaging adds itself.
 func (c *Config) resources(goos, goarch string, reserved ...string) ([]resource, error) {
@@ -111,7 +197,7 @@ func (c *Config) resources(goos, goarch string, reserved ...string) ([]resource,
 // resourcesWith is resources with the native libraries of the app's
 // packages (see natives), installed at the top like listed resources.
 func (c *Config) resourcesWith(goos, goarch string, natives []source, reserved ...string) ([]resource, error) {
-	m := &merger{c: c, reserved: map[string]string{}}
+	m := &merger{c: c, reserved: map[string]string{}, filter: c.resourceFilter()}
 	for _, name := range reserved {
 		m.reserved[strings.ToLower(name)] = name
 	}
@@ -129,10 +215,24 @@ func (c *Config) resourcesWith(goos, goarch string, natives []source, reserved .
 	}
 	var top []source
 	platforms := map[string]bool{}
+	devIcon := ""
+	if icon := c.devIcon(); icon != "" {
+		devIcon = filepath.Clean(c.path(icon))
+	}
+	devICO := ""
+	if icon := c.Windows.Icon; icon != "" {
+		devICO = filepath.Clean(c.path(devIconPath(icon)))
+	}
 	for _, e := range entries {
 		name, path := e.Name(), filepath.Join(dir, e.Name())
-		if hiddenName(name) {
+		// The sweep of resources/ takes the top level as it is: a hidden
+		// entry there is the repository's, not the app's (dotfiles inside a
+		// resource directory ship; see walk).
+		if hiddenName(name) || m.filter.excludes(path, isDir(path)) {
 			continue
+		}
+		if clean := filepath.Clean(path); clean == devIcon || clean == devICO {
+			continue // the development app's icon, which no app reads
 		}
 		if _, _, ok := platformDir(name); ok {
 			if !isDir(path) {
@@ -234,6 +334,7 @@ func (s source) stat(path string) (fs.FileInfo, error) {
 type merger struct {
 	c        *Config
 	reserved map[string]string // the packaging's own files, by lower-case name
+	filter   *resourceFilter
 	list     []resource
 }
 
@@ -268,8 +369,18 @@ func (m *merger) merge(sources []source) error {
 func (m *merger) place(group []source) error {
 	first := group[0]
 	if len(group) == 1 && first.amd64 == "" {
-		m.list = append(m.list, resource{name: first.name, src: first.path, nested: first.nested})
+		r := resource{name: first.name, src: first.path, nested: first.nested}
+		if !first.listed {
+			r.filter = m.filter
+		}
+		m.list = append(m.list, r)
 		return nil
+	}
+	if same, err := m.sameDotfile(group); err != nil || same {
+		if same {
+			m.list = append(m.list, resource{name: first.name, src: first.path, nested: first.nested})
+		}
+		return err
 	}
 	var children []source
 	for i, s := range group {
@@ -297,6 +408,33 @@ func (m *merger) place(group []source) error {
 	return m.merge(children)
 }
 
+// sameDotfile reports whether the sources of a group are one dotfile that
+// directories which merge all hold, with the same contents, such as the
+// .gitkeep of an otherwise empty directory: it is installed once.
+func (m *merger) sameDotfile(group []source) (bool, error) {
+	first := group[0]
+	if !hiddenName(path.Base(first.name)) {
+		return false, nil
+	}
+	for _, s := range group {
+		if s.name != first.name || s.listed || !s.nested {
+			return false, nil
+		}
+		for _, p := range []string{s.path, s.amd64} {
+			if p == "" {
+				continue
+			}
+			if info, err := s.stat(p); err != nil || !info.Mode().IsRegular() {
+				return false, err
+			}
+			if same, err := sameContents(first.path, p); err != nil || !same {
+				return false, err
+			}
+		}
+	}
+	return true, nil
+}
+
 // isDir reports whether s is a directory: for a universal pair, both
 // halves or neither must be.
 func (m *merger) isDir(s source) (bool, error) {
@@ -321,12 +459,12 @@ func (m *merger) isDir(s source) (bool, error) {
 // which must have the same names. nested tells whether s is in a
 // directory of the project rather than a platform directory.
 func (m *merger) children(s source, nested bool) ([]source, error) {
-	names, err := entryNames(s.path)
+	names, err := m.entryNames(s.path, nested)
 	if err != nil {
 		return nil, err
 	}
 	if s.amd64 != "" {
-		amd64, err := entryNames(s.amd64)
+		amd64, err := m.entryNames(s.amd64, nested)
 		if err != nil {
 			return nil, err
 		}
@@ -355,18 +493,25 @@ func (m *merger) children(s source, nested bool) ([]source, error) {
 	return list, nil
 }
 
-// entryNames returns the names in dir, sorted, but those starting with a
-// dot.
-func entryNames(dir string) ([]string, error) {
+// entryNames returns the names in dir that the app ships, sorted: not
+// those starting with a dot, but the files when nested, as walk ships
+// them, nor those the filter excludes, whose links are followed unless
+// nested.
+func (m *merger) entryNames(dir string, nested bool) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
 	}
 	var names []string
 	for _, e := range entries {
-		if !hiddenName(e.Name()) {
-			names = append(names, e.Name())
+		n := e.Name()
+		path := filepath.Join(dir, n)
+		info, err := source{nested: nested}.stat(path)
+		isDir := err == nil && info.IsDir()
+		if hiddenName(n) && (!nested || isDir) || nested && junkName(n) || m.filter.excludes(path, isDir) {
+			continue
 		}
+		names = append(names, n)
 	}
 	return names, nil
 }
@@ -524,15 +669,30 @@ func sameContents(a, b string) (bool, error) {
 func reservedNames(c *Config, goos string) []string {
 	switch goos {
 	case "darwin":
+		if c.MacOS.Icon != "" {
+			return []string{bundleIcon, bundleCatalog}
+		}
 		return []string{bundleIcon}
 	case "windows":
-		return []string{c.executableName() + ".exe"}
+		return []string{c.executableName() + ".exe", installPS1Name}
 	}
-	name := slugify(c.executableName())
+	name := c.slug()
 	return []string{name, name + ".desktop", name + ".png", name + ".xml", installScriptName}
 }
 
 func hiddenName(name string) bool { return strings.HasPrefix(name, ".") }
+
+// junkName reports the names desktops and editors leave behind inside a
+// directory. Only a hidden directory is skipped whole; a hidden file is data
+// an app may read by name — dsh's provider catalog is
+// dist/providers/data/.manifest.json — so it ships.
+func junkName(name string) bool {
+	switch name {
+	case ".DS_Store", "Thumbs.db", "desktop.ini":
+		return true
+	}
+	return false
+}
 
 // copyResources copies list into dir.
 func copyResources(list []resource, dir string) error {
@@ -552,6 +712,170 @@ func copyResources(list []resource, dir string) error {
 		}
 	}
 	return nil
+}
+
+// syncResources makes dir hold list as copyResources copies it, touching
+// only what changed: a file whose permissions, size and modification time
+// are its source's stays as it is, and a changed one is copied to tmp, a
+// directory on the same volume, then renamed over the old. It removes what
+// else dir holds, but not the top-level entries named in keep, nor hidden
+// ones.
+func syncResources(list []resource, dir, tmp string, keep map[string]bool) error {
+	want := map[string]bool{}
+	for _, r := range list {
+		dst := filepath.Join(dir, filepath.FromSlash(r.name))
+		for p := dst; p != dir && p != filepath.Dir(p); p = filepath.Dir(p) {
+			want[syncKey(p)] = true
+		}
+		if r.src == "" {
+			if err := syncDir(dst); err != nil {
+				return err
+			}
+			continue
+		}
+		if within(dir, r.src) {
+			return fmt.Errorf("resource %s contains the directory it is copied to", r.src)
+		}
+		if r.lipo != "" { // only macOS bundles have them, which are not synced
+			if err := os.RemoveAll(dst); err != nil {
+				return err
+			}
+			if err := r.copyTo(dst); err != nil {
+				return err
+			}
+			continue
+		}
+		err := r.walk(func(path string, info fs.FileInfo) error {
+			rel, err := filepath.Rel(r.src, path)
+			if err != nil {
+				return err
+			}
+			target := filepath.Join(dst, rel)
+			want[syncKey(target)] = true
+			return syncEntry(path, target, tmp, info)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if keep[e.Name()] || hiddenName(e.Name()) {
+			continue
+		}
+		// Best effort, as replacePath: Windows keeps running executables.
+		_ = filepath.WalkDir(filepath.Join(dir, e.Name()), func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if !want[syncKey(path)] {
+				_ = os.RemoveAll(path)
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		})
+	}
+	return nil
+}
+
+// renameResource moves a copied resource into place; tests make it fail as
+// for a file in use.
+var renameResource = renamePackageStage
+
+// syncKey is the key of path among those syncResources places, which
+// ignores case where file systems usually do.
+func syncKey(path string) string {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(path)
+	}
+	return path
+}
+
+// syncDir makes dst a directory, replacing a file there.
+func syncDir(dst string) error {
+	if info, err := os.Lstat(dst); err == nil && !info.IsDir() {
+		if err := os.Remove(dst); err != nil {
+			return err
+		}
+	}
+	return os.MkdirAll(dst, 0o755)
+}
+
+// syncEntry places path, which info describes, at target unless it is
+// there already.
+func syncEntry(path, target, tmp string, info fs.FileInfo) error {
+	old, err := os.Lstat(target)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	switch mode := info.Mode(); {
+	case mode.IsDir():
+		return syncDir(target)
+	case mode&fs.ModeSymlink != 0:
+		link, err := os.Readlink(path)
+		if err != nil {
+			return err
+		}
+		if old != nil && old.Mode()&fs.ModeSymlink != 0 {
+			if l, err := os.Readlink(target); err == nil && l == link {
+				return nil
+			}
+		}
+		if err := os.RemoveAll(target); err != nil {
+			return err
+		}
+		return os.Symlink(link, target)
+	case mode.IsRegular():
+		if old != nil && old.Mode().IsRegular() && old.Mode().Perm() == mode.Perm() &&
+			old.Size() == info.Size() && old.ModTime().Equal(info.ModTime()) {
+			return nil
+		}
+		f, err := os.CreateTemp(tmp, "resource-")
+		if err != nil {
+			return err
+		}
+		f.Close()
+		defer os.Remove(f.Name())
+		if err := copyFile(path, f.Name(), mode.Perm()); err != nil {
+			return err
+		}
+		// CreateTemp made it 0600, which copyFile's mode does not change.
+		if err := os.Chmod(f.Name(), mode.Perm()); err != nil {
+			return err
+		}
+		if err := os.Chtimes(f.Name(), info.ModTime(), info.ModTime()); err != nil {
+			return err
+		}
+		if old != nil && old.IsDir() {
+			if err := os.RemoveAll(target); err != nil {
+				return err
+			}
+		}
+		if err := renameResource(f.Name(), target); err != nil {
+			if link, ok := errors.AsType[*os.LinkError](err); ok {
+				err = link.Err
+			}
+			return &resourceInUseError{path, target, err}
+		}
+		return nil
+	}
+	return fmt.Errorf("resource %s is not a regular file", path)
+}
+
+// resourceInUseError is a changed resource whose placed copy cannot be
+// replaced, as Windows keeps a file a program has open or runs.
+type resourceInUseError struct {
+	src, target string
+	err         error
+}
+
+func (e *resourceInUseError) Error() string {
+	return fmt.Sprintf("%s changed, but %s cannot be replaced (%v): a program may have it open, such as one the app started", e.src, e.target, e.err)
 }
 
 // copyResource copies a file or directory to dst like `cp -RH`: src itself
@@ -603,8 +927,9 @@ func walkResource(src string, fn func(path string, info fs.FileInfo) error) erro
 }
 
 // walk calls fn for the source of r and, when it is a directory,
-// everything in it, in the order copyTo copies them. Only links inside it
-// are not followed, or with nested, the source itself too.
+// everything in it that the app ships, in the order copyTo copies them.
+// Only links inside it are not followed, or with nested, the source
+// itself too.
 func (r resource) walk(fn func(path string, info fs.FileInfo) error) error {
 	stat := os.Stat
 	if r.nested {
@@ -624,12 +949,17 @@ func (r resource) walk(fn func(path string, info fs.FileInfo) error) error {
 			return err
 		}
 		for _, e := range entries {
-			if hiddenName(e.Name()) {
-				continue
-			}
 			child, err := e.Info() // links are not followed
 			if err != nil {
 				return err
+			}
+			// See junkName: dotfiles ship, hidden directories and the
+			// droppings of a file manager do not.
+			if junkName(e.Name()) || (hiddenName(e.Name()) && child.IsDir()) {
+				continue
+			}
+			if r.filter.excludes(filepath.Join(path, e.Name()), child.IsDir()) {
+				continue
 			}
 			if err := walk(filepath.Join(path, e.Name()), child); err != nil {
 				return err
@@ -685,48 +1015,60 @@ func within(path, dir string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// signNestedCode signs the code among the resources of a bundle, which
-// codesign --deep leaves alone: it only signs the bundle's code
-// directories, and notarization rejects unsigned code anywhere. Code is
-// signed from the inside out: Mach-O files, then the bundles holding them
+// signNestedCode signs code in a bundle's Resources and Frameworks before
+// the app itself. Notarization rejects unsigned code anywhere, including
+// resources that codesign --deep leaves alone. Code is signed from the inside
+// out: Mach-O files, then the bundles holding them
 // (apps, frameworks, plug-ins), whose signatures seal what they contain. A
-// real identity signs all of it. Ad hoc signing only signs what has no
-// valid signature, so that copies keep their own: Mach-O files without
-// one, which Apple silicon does not run, bundles that are not sealed, and
-// the bundles around what it signed. Code keeps the entitlements it is
-// signed with, unless macos.helperEntitlements gives it others.
+// real identity signs all of it in a production build. Ad hoc signing, and
+// a development build whatever its identity, only sign what has no valid
+// signature (keepsSignatures), so that copies keep their own: Mach-O files
+// without one, which Apple silicon does not run, bundles that are not
+// sealed, and the bundles around what it signed. Code keeps the
+// entitlements it is signed with, unless macos.helperEntitlements gives it
+// others.
 func signNestedCode(c *Config, app, identity string, production bool) error {
-	dir := filepath.Join(app, "Contents", "Resources")
 	type nested struct {
-		path, name string // name: the path in dir, with slashes
+		path, name string // name: the path in the root, with slashes
+		frameworks bool   // under Contents/Frameworks, not Resources
 		bundle     bool
 		signed     bool // a Mach-O file with a signature
 	}
 	var files, bundles []nested
-	err := walkResource(dir, func(path string, info fs.FileInfo) error {
-		rel, _ := filepath.Rel(dir, path)
-		n := nested{path: path, name: filepath.ToSlash(rel), bundle: info.IsDir()}
-		switch {
-		case info.Mode().IsRegular():
-			var ok bool
-			if ok, n.signed = machO(path); ok {
-				files = append(files, n)
+	for _, root := range []string{"Resources", "Frameworks"} {
+		dir := filepath.Join(app, "Contents", root)
+		if root == "Frameworks" {
+			if _, err := os.Stat(dir); os.IsNotExist(err) {
+				continue
 			}
-		case info.IsDir() && isBundle(path):
-			bundles = append(bundles, n)
 		}
-		return nil
-	})
-	if err != nil {
-		return err
+		err := walkResource(dir, func(path string, info fs.FileInfo) error {
+			rel, _ := filepath.Rel(dir, path)
+			n := nested{path: path, name: filepath.ToSlash(rel), frameworks: root == "Frameworks", bundle: info.IsDir()}
+			switch {
+			case info.Mode().IsRegular():
+				var ok bool
+				if ok, n.signed = machO(path); ok {
+					files = append(files, n)
+				}
+			case info.IsDir() && isBundle(path):
+				bundles = append(bundles, n)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
 	}
-	inside := func(bundle string, list []nested) bool {
-		return slices.ContainsFunc(list, func(n nested) bool { return strings.HasPrefix(n.name, bundle+"/") })
+	inside := func(bundle nested, list []nested) bool {
+		return slices.ContainsFunc(list, func(n nested) bool {
+			return n.frameworks == bundle.frameworks && strings.HasPrefix(n.name, bundle.name+"/")
+		})
 	}
 	list := slices.Clone(files)
 	for _, b := range bundles {
 		// Bundles without code, such as localizations, are resources.
-		if inside(b.name, files) {
+		if inside(b, files) {
 			list = append(list, b)
 		}
 	}
@@ -740,7 +1082,7 @@ func signNestedCode(c *Config, app, identity string, production bool) error {
 	for name, file := range c.MacOS.HelperEntitlements {
 		name = filepath.ToSlash(filepath.Clean(name))
 		entitlements[name] = c.path(file)
-		if !slices.ContainsFunc(list, func(n nested) bool { return n.name == name }) {
+		if !slices.ContainsFunc(list, func(n nested) bool { return !n.frameworks && n.name == name }) {
 			unknown = append(unknown, name)
 		}
 	}
@@ -751,24 +1093,40 @@ func signNestedCode(c *Config, app, identity string, production bool) error {
 
 	var signed []nested
 	for _, n := range list {
-		ent := entitlements[n.name]
-		if identity == "-" && ent == "" {
+		var ent string
+		if !n.frameworks {
+			ent = entitlements[n.name]
+		}
+		if keepsSignatures(identity, production) && ent == "" {
 			switch {
 			case !n.bundle && n.signed:
 				continue
-			case n.bundle && !inside(n.name, signed):
+			case n.bundle && !inside(n, signed):
 				if exec.Command("codesign", "--verify", n.path).Run() == nil {
 					continue
 				}
 			}
 		}
 		args := nestedCodesignArgs(identity, ent, production)
-		if out, err := exec.Command("codesign", append(args, n.path)...).CombinedOutput(); err != nil {
+		if out, err := signCode(n.name, identity, append(args, n.path)...); err != nil {
 			return fmt.Errorf("codesign %s: %v\n%s", n.name, err, out)
 		}
 		signed = append(signed, n)
 	}
 	return nil
+}
+
+// keepsSignatures reports whether signing the code among the resources
+// leaves what is validly signed as it is. Ad hoc signing does. So does a
+// development build, signed as Xcode signs Debug builds: macOS 27 lets a
+// program signed by an Apple Development certificate see less than the same
+// program signed ad hoc or by its vendor (a copy of mihomo so re-signed no
+// longer sees other processes' sockets in net.inet.tcp.pcblist_n, whatever
+// its identifier), and a development build has no hardened runtime, so the
+// app loads libraries of any signature. A production build signs all of it,
+// as notarization wants one team and the hardened runtime everywhere.
+func keepsSignatures(identity string, production bool) bool {
+	return identity == "-" || !production
 }
 
 // nestedCodesignArgs returns the codesign arguments, before the path, that

@@ -21,16 +21,23 @@ import (
 // creates.
 type session struct {
 	u *updater
+	// t are the texts of the window, in the language the app showed when
+	// the check began: a window keeps its language while it is open.
+	t *text
 	// ctx is canceled when the session ends, the user cancels or the
 	// window closes.
 	ctx       context.Context
 	cancel    context.CancelFunc
 	responses chan response
+	// rechecks asks the session to check again while it offers an
+	// update (offering).
+	rechecks chan struct{}
 
 	// showMu is held while the window is being created.
 	showMu sync.Mutex
 
-	mu sync.Mutex
+	mu       sync.Mutex
+	answered bool
 	// user is set when the user asked for the check: the window shows
 	// from the start and reports that the app is up to date.
 	user    bool
@@ -40,13 +47,17 @@ type session struct {
 	changed chan struct{} // closed when the view changes
 	win     *mygo.Window
 	release bool // the window has the size of a release view
+	// offering is set while the window offers an update and waits for the
+	// user's answer.
+	offering bool
 }
 
-func newSession(u *updater, user bool) *session {
+func newSession(u *updater, t *text, user bool) *session {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &session{
-		u: u, user: user, ctx: ctx, cancel: cancel,
+		u: u, t: t, user: user, ctx: ctx, cancel: cancel,
 		responses: make(chan response, 1),
+		rechecks:  make(chan struct{}, 1),
 		changed:   make(chan struct{}),
 	}
 }
@@ -80,6 +91,7 @@ func (s *session) set(v view) {
 	v.Prompt = s.view.Prompt
 	if !slices.Equal(v.Buttons, s.view.Buttons) {
 		v.Prompt++
+		s.answered = false
 	}
 	s.view = v
 	close(s.changed)
@@ -102,7 +114,7 @@ func (s *session) NewWindow(content mygo.Content) *mygo.Window {
 	width, height := frontend.Size(v.Release)
 	light, dark := frontend.Background()
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:             s.u.text().Title,
+		Title:             s.t.Title,
 		Width:             width,
 		Height:            height,
 		UseContentSize:    true,
@@ -153,7 +165,7 @@ func (s *session) Fit(width, height int) {
 }
 
 // Texts returns the texts of the window around its views.
-func (s *session) Texts() frontend.Texts { return s.u.text().texts() }
+func (s *session) Texts() frontend.Texts { return s.t.texts() }
 
 // Icon returns the icon of the window, or nil.
 func (s *session) Icon() []byte { return s.u.icon() }
@@ -202,6 +214,40 @@ func (s *session) promote() {
 	s.show()
 }
 
+// recheck asks the session to check again and then bring its window to
+// the front, when the window offers an update. It reports whether it does.
+func (s *session) recheck() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.offering {
+		return false
+	}
+	select {
+	case s.rechecks <- struct{}{}:
+	default: // already asked
+	}
+	return true
+}
+
+// setOffering sets whether the window offers an update. When the offer
+// ends with a re-check still asked for, the window comes to the front, as
+// the user asked, unless it closed.
+func (s *session) setOffering(on bool) {
+	s.mu.Lock()
+	s.offering = on
+	s.mu.Unlock()
+	if on {
+		return
+	}
+	select {
+	case <-s.rechecks:
+		if s.ctx.Err() == nil {
+			s.promote()
+		}
+	default:
+	}
+}
+
 // wait waits for the user to respond to the view, or the window to close.
 func (s *session) wait() response {
 	select {
@@ -216,11 +262,11 @@ func (s *session) wait() response {
 // response to a prompt counts, and only with one of its buttons.
 func (s *session) Respond(prompt int, a action, automaticDownloads bool) {
 	s.mu.Lock()
-	ok := prompt == s.view.Prompt && slices.ContainsFunc(s.view.Buttons, func(b button) bool {
+	ok := !s.answered && prompt == s.view.Prompt && slices.ContainsFunc(s.view.Buttons, func(b button) bool {
 		return b.Action == a && !b.Disabled
 	})
 	if ok {
-		s.view.Prompt++
+		s.answered = true
 	}
 	s.mu.Unlock()
 	switch {
@@ -232,6 +278,17 @@ func (s *session) Respond(prompt int, a action, automaticDownloads bool) {
 		case s.responses <- response{a, automaticDownloads}:
 		default: // the session ended
 		}
+	}
+}
+
+// SetAutomaticDownloads saves the user's choice of the checkbox while the
+// window offers an update.
+func (s *session) SetAutomaticDownloads(on bool) {
+	s.mu.Lock()
+	ok := s.offering && !s.ended
+	s.mu.Unlock()
+	if ok {
+		s.u.setAutomaticDownloads(on)
 	}
 }
 
@@ -299,8 +356,8 @@ func (t *text) unavailableView() view {
 	return view{Title: t.Unavailable, Message: msg, Buttons: t.ok()}
 }
 
-func (t *text) errorView(msg string, err error) view {
-	return view{Title: t.Error, Message: msg, Detail: err.Error(), Buttons: t.ok()}
+func (t *text) errorView(msg, detail string) view {
+	return view{Title: t.Error, Message: msg, Detail: detail, Buttons: t.ok()}
 }
 
 func (t *text) availableView(r *release, automaticDownloads bool) view {

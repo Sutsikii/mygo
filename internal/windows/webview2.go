@@ -3,14 +3,7 @@
 package windows
 
 import (
-	"errors"
-	"fmt"
-	"os"
-	"path/filepath"
-	"runtime"
-	"strconv"
 	"strings"
-	"syscall"
 	"unsafe"
 )
 
@@ -23,10 +16,12 @@ const (
 	envCreateWebResourceResponse = 4
 
 	// ICoreWebView2Controller, ICoreWebView2Controller2
+	ctlGetIsVisible                      = 3
 	ctlPutIsVisible                      = 4
 	ctlPutBounds                         = 6
 	ctlGetZoomFactor                     = 7
 	ctlPutZoomFactor                     = 8
+	ctlAddZoomFactorChanged              = 9
 	ctlMoveFocus                         = 12
 	ctlAddAcceleratorKeyPressed          = 19
 	ctlNotifyParentWindowPositionChanged = 23
@@ -35,34 +30,38 @@ const (
 	ctl2PutDefaultBackgroundColor        = 27
 
 	// ICoreWebView2
-	wvGetSettings                         = 3
-	wvGetSource                           = 4
-	wvNavigate                            = 5
-	wvNavigateToString                    = 6
-	wvAddNavigationStarting               = 7
-	wvAddContentLoading                   = 9
-	wvAddPermissionRequested              = 23
-	wvAddNavigationCompleted              = 15
-	wvAddProcessFailed                    = 25
-	wvAddScriptToExecuteOnDocumentCreated = 27
-	wvExecuteScript                       = 29
-	wvCapturePreview                      = 30
-	wvReload                              = 31
-	wvAddWebMessageReceived               = 34
-	wvCallDevToolsProtocolMethod          = 36
-	wvGetCanGoBack                        = 38
-	wvGetCanGoForward                     = 39
-	wvGoBack                              = 40
-	wvGoForward                           = 41
-	wvStop                                = 43
-	wvAddNewWindowRequested               = 44
-	wvAddDocumentTitleChanged             = 46
-	wvGetDocumentTitle                    = 48
-	wvOpenDevToolsWindow                  = 51
-	wvAddWebResourceRequested             = 55
-	wvAddWebResourceRequestedFilter       = 57
-	wvRemoveWebResourceRequestedFilter    = 58
-	wvAddWindowCloseRequested             = 59
+	wvGetSettings                            = 3
+	wvGetSource                              = 4
+	wvNavigate                               = 5
+	wvNavigateToString                       = 6
+	wvAddNavigationStarting                  = 7
+	wvAddContentLoading                      = 9
+	wvAddPermissionRequested                 = 23
+	wvAddNavigationCompleted                 = 15
+	wvAddProcessFailed                       = 25
+	wvAddScriptToExecuteOnDocumentCreated    = 27
+	wvRemoveScriptToExecuteOnDocumentCreated = 28
+	wvExecuteScript                          = 29
+	wvCapturePreview                         = 30
+	wvReload                                 = 31
+	wvAddWebMessageReceived                  = 34
+	wvCallDevToolsProtocolMethod             = 36
+	wvGetBrowserProcessId                    = 37
+	wvGetCanGoBack                           = 38
+	wvGetCanGoForward                        = 39
+	wvGoBack                                 = 40
+	wvGoForward                              = 41
+	wvStop                                   = 43
+	wvAddNewWindowRequested                  = 44
+	wvAddDocumentTitleChanged                = 46
+	wvGetDocumentTitle                       = 48
+	wvOpenDevToolsWindow                     = 51
+	wvAddContainsFullScreenElementChanged    = 52
+	wvGetContainsFullScreenElement           = 54
+	wvAddWebResourceRequested                = 55
+	wvAddWebResourceRequestedFilter          = 57
+	wvRemoveWebResourceRequestedFilter       = 58
+	wvAddWindowCloseRequested                = 59
 
 	// ICoreWebView2Settings, ICoreWebView2Settings2
 	setPutIsScriptEnabled                = 4
@@ -71,14 +70,31 @@ const (
 	setPutIsStatusBarEnabled             = 10
 	setPutAreDevToolsEnabled             = 12
 	setPutAreDefaultContextMenusEnabled  = 14
+	setGetIsZoomControlEnabled           = 17
 	setPutIsZoomControlEnabled           = 18
 	set2GetUserAgent                     = 21
 	set2PutUserAgent                     = 22
+
+	// ICoreWebView2Settings3
+	set3GetAreBrowserAcceleratorKeysEnabled = 23
+	set3PutAreBrowserAcceleratorKeysEnabled = 24
+
+	// ICoreWebView2Settings4. Password autosave is 25 and 26, and stays at
+	// WebView2's default, which is off.
+	set4GetIsGeneralAutofillEnabled = 27
+	set4PutIsGeneralAutofillEnabled = 28
+
+	// ICoreWebView2Settings5, ICoreWebView2Settings6
+	set5GetIsPinchZoomEnabled       = 29
+	set5PutIsPinchZoomEnabled       = 30
+	set6GetIsSwipeNavigationEnabled = 31
+	set6PutIsSwipeNavigationEnabled = 32
 
 	// Event arguments and helpers.
 	navStartingGetURI             = 3
 	navStartingGetIsUserInitiated = 4
 	navStartingPutCancel          = 8
+	navStarting3GetNavigationKind = 12
 	navCompletedGetIsSuccess      = 3
 	navCompletedGetWebErrorStatus = 4
 	msgTryGetWebMessageAsString   = 5
@@ -87,7 +103,10 @@ const (
 	objectsGetValueAtIndex        = 4
 	fileGetPath                   = 3
 	newWinGetURI                  = 3
+	newWinPutNewWindow            = 4
 	newWinPutHandled              = 6
+	newWinGetIsUserInitiated      = 8 // after get_NewWindow (5), put_Handled (6), get_Handled (7)
+	newWinGetDeferral             = 9
 	newWinGetWindowFeatures       = 10
 	featGetHasPosition            = 3
 	featGetHasSize                = 4
@@ -103,6 +122,7 @@ const (
 	reqGetMethod                  = 5
 	reqGetContent                 = 7
 	reqGetHeaders                 = 9
+	headersRemoveHeader           = 7
 	headersGetIterator            = 8
 	iterGetCurrentHeader          = 3
 	iterGetHasCurrentHeader       = 4
@@ -117,187 +137,137 @@ const (
 	dlStartGetResultFilePath      = 6
 	dlStartPutResultFilePath      = 7
 	dlStartPutHandled             = 9
+	dlOpAddBytesReceivedChanged   = 3
 	dlOpAddStateChanged           = 7
 	dlOpGetURI                    = 9
+	dlOpGetTotalBytesToReceive    = 12
+	dlOpGetBytesReceived          = 13
 	dlOpGetState                  = 16
 	dlOpGetInterruptReason        = 17
-	permGetURI                    = 3
-	permGetKind                   = 4
-	permPutState                  = 7
-	accelGetKeyEventKind          = 3
-	accelGetVirtualKey            = 4
-	accelPutHandled               = 8
+	dlOpCancel                    = 18
+	dlOpPause                     = 19
+	dlOpResume                    = 20
+	// dlInterruptUserPaused is the interrupt reason Pause reports: the
+	// download is interrupted while paused, and Resume continues it.
+	dlInterruptUserPaused = 28
+	permGetURI            = 3
+	permGetKind           = 4
+	permPutState          = 7
+	accelGetKeyEventKind  = 3
+	accelGetVirtualKey    = 4
+	accelPutHandled       = 8
+)
+
+// ICoreWebView2_8, whose methods follow ICoreWebView2_7's PrintToPdf (80)
+// in WebView2.h: add_IsMutedChanged (81), remove_IsMutedChanged (82),
+// get_IsMuted (83), put_IsMuted (84), add_IsDocumentPlayingAudioChanged
+// (85), remove_IsDocumentPlayingAudioChanged (86) and
+// get_IsDocumentPlayingAudio (87).
+const (
+	wv8AddIsMutedChanged                = 81
+	wv8GetIsMuted                       = 83
+	wv8PutIsMuted                       = 84
+	wv8AddIsDocumentPlayingAudioChanged = 85
+	wv8GetIsDocumentPlayingAudio        = 87
+)
+
+// ICoreWebView2_3 follows ICoreWebView2_2's methods, the last of which is
+// get_Environment (67), in WebView2.h: TrySuspend (68), Resume (69),
+// get_IsSuspended (70), then SetVirtualHostNameToFolderMapping (71) and
+// ClearVirtualHostNameToFolderMapping (72), before ICoreWebView2_4's
+// add_FrameCreated (73). TrySuspend's completion handler is called with
+// an HRESULT and a BOOL telling whether the web view was suspended.
+const (
+	wv3TrySuspend     = 68
+	wv3Resume         = 69
+	wv3GetIsSuspended = 70
+)
+
+// ICoreWebView2_19 follows ICoreWebView2_18's
+// remove_LaunchingExternalUriScheme (118) in WebView2.h with
+// get_MemoryUsageTargetLevel (119) and put_MemoryUsageTargetLevel (120),
+// before ICoreWebView2_20's get_FrameId (121). The level is a
+// COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL: NORMAL (0) or LOW (1), as
+// platform.MemoryTarget's values.
+const (
+	wv19GetMemoryUsageTargetLevel = 119
+	wv19PutMemoryUsageTargetLevel = 120
+)
+
+// ICoreWebView2_22 (SDK 1.0.2651.64, runtime 127) follows
+// ICoreWebView2_21's methods in WebView2.h with
+// AddWebResourceRequestedFilterWithRequestSourceKinds (123) and its Remove
+// twin (124). Unlike ICoreWebView2's AddWebResourceRequestedFilter (57),
+// whose filters reach only the main frame and its same-origin iframes,
+// its filters reach iframes of other origins too.
+const (
+	wv22AddWebResourceRequestedFilterWithRequestSourceKinds = 123
+
+	requestSourceDocument = 1 // COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT
 )
 
 var (
 	iidICoreWebView2Controller2                  = guid("c979903e-d4ca-4228-92eb-47ee3fa96eab")
 	iidICoreWebView2Settings2                    = guid("ee9a0f68-f46c-4e32-ac23-ef8cac224d2a")
+	iidICoreWebView2Settings3                    = guid("fdb5ab74-af33-4854-84f0-0a631deb5eba")
+	iidICoreWebView2Settings4                    = guid("cb56846c-4168-4d53-b04f-03b6d6796ff2")
+	iidICoreWebView2Settings5                    = guid("183e7052-1d03-43a0-ab99-98e043b66b39")
+	iidICoreWebView2Settings6                    = guid("11cb3acd-9bc8-43b8-83bf-f40753714f87")
 	iidICoreWebView2WebMessageReceivedEventArgs2 = guid("06fc7ab7-c90c-4297-9389-33ca01cf6d5e")
+	iidICoreWebView2NavigationStartingEventArgs3 = guid("ddffe494-4942-4bd2-ab73-35b8ff40e19f")
 	iidICoreWebView2File                         = guid("f2c19559-6bc1-4583-a757-90021be9afec")
+	iidICoreWebView2_3                           = guid("a0d6df20-3b92-416d-aa0c-437a9c727857")
 	iidICoreWebView2_4                           = guid("20d02d59-6df2-42dc-bd06-f98a694b1302")
+	iidICoreWebView2_8                           = guid("e9632730-6e1e-43ab-b7b8-7b2c9e62e094")
 	iidICoreWebView2_13                          = guid("f75f09a8-667e-4983-88d6-c8773f315e84")
+	iidICoreWebView2_19                          = guid("6921f954-79b0-437f-a997-c85811897c68")
+	iidICoreWebView2_22                          = guid("db75dfc7-a857-4632-a398-6969dde26c0a")
 	iidICoreWebView2Profile2                     = guid("fa740d4b-5eae-4344-a8ad-74be31925397")
+	iidICoreWebView2Environment8                 = guid("d6eb91dd-c3d2-45e5-bd29-6dc2bc4de9cf")
 )
 
-// The WebView2 Runtime channels, most stable first.
-var webView2Channels = []string{
-	"{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}", // Stable (Evergreen)
-	"{2CD8A007-E189-409D-A2C8-9AF4EF3C72AA}", // Beta
-	"{0D50BFEC-CD6A-4F9A-964C-C7416E3ACB10}", // Dev
-	"{65C35B14-6C1D-4122-AC46-7148CC9D6497}", // Canary
-}
+// ICoreWebView2Environment8's GetProcessInfos follows
+// add_ProcessInfosChanged (16) and remove_ProcessInfosChanged (17); the
+// collection it returns has get_Count and GetValueAtIndex, each
+// ICoreWebView2ProcessInfo get_ProcessId and get_Kind.
+const (
+	env8GetProcessInfos      = 18
+	procInfosGetCount        = 3
+	procInfosGetValueAtIndex = 4
+	procInfoGetProcessId     = 3
+	procInfoGetKind          = 4
+
+	processKindGPU = 4 // COREWEBVIEW2_PROCESS_KIND_GPU
+)
 
 const (
 	hkeyCurrentUser  = 0x80000001
 	hkeyLocalMachine = 0x80000002
 	keyQueryValue    = 0x0001
-	keyWow6432Key    = 0x0200
 )
 
-// errNoWebView2 explains how to get the runtime.
-var errNoWebView2 = errors.New("mygo: the Microsoft Edge WebView2 Runtime is not installed; get it from https://go.microsoft.com/fwlink/p/?LinkId=2124703")
+// unthrottledArguments are the browser's arguments that keep the pages of
+// hidden, minimized and covered windows running at full speed
+// (PageOptions.BackgroundThrottling): timers unthrottled, renderers at
+// the priority of visible ones, and covered windows not taken for hidden.
+const unthrottledArguments = "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows"
 
-// createEnvironment starts creating the WebView2 environment; done runs on
-// the main thread with it, or with an error.
-func createEnvironment(userData string, done func(env uintptr, err error)) error {
-	completed := func(hr, env uintptr) {
-		if failed(hr) || env == 0 {
-			done(0, hresultError("creating the WebView2 environment", hr))
-			return
-		}
-		addRef(env)
-		done(env, nil)
-	}
-	dataDir := u16(userData)
+// autoplayArguments are the browser's arguments that let pages play
+// audible media without a user gesture (PageOptions.Autoplay).
+const autoplayArguments = "--autoplay-policy=no-user-gesture-required"
 
-	// An official loader next to the executable wins.
-	if exe, err := os.Executable(); err == nil {
-		loader := filepath.Join(filepath.Dir(exe), "WebView2Loader.dll")
-		if _, err := os.Stat(loader); err == nil {
-			proc := syscall.NewLazyDLL(loader).NewProc("CreateCoreWebView2EnvironmentWithOptions")
-			if proc.Find() == nil {
-				hr := withHandler(completed, func(h uintptr) uintptr {
-					r, _, _ := proc.Call(0, uintptr(unsafe.Pointer(dataDir)), 0, h)
-					return r
-				})
-				if failed(hr) {
-					return hresultError("CreateCoreWebView2EnvironmentWithOptions", hr)
-				}
-				return nil
-			}
-		}
+// browserArguments are the browser's additional arguments for a first page
+// that asks not to be throttled, or to play without a user gesture, or
+// both; "" for neither.
+func browserArguments(unthrottled, autoplay bool) string {
+	var args []string
+	if unthrottled {
+		args = append(args, unthrottledArguments)
 	}
-
-	// Otherwise the installed runtime's client library, as the loader
-	// does: a fixed version runtime named by
-	// WEBVIEW2_BROWSER_EXECUTABLE_FOLDER, else the Evergreen runtime.
-	client, runtimeType := "", uintptr(0)
-	if dir := os.Getenv("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER"); dir != "" {
-		client, runtimeType = clientDLL(dir), 1
-	} else {
-		client = installedClientDLL()
+	if autoplay {
+		args = append(args, autoplayArguments)
 	}
-	if client == "" {
-		return errNoWebView2
-	}
-	dll := syscall.NewLazyDLL(client)
-	proc := dll.NewProc("CreateWebViewEnvironmentWithOptionsInternal")
-	if err := proc.Find(); err != nil {
-		return fmt.Errorf("mygo: unsupported WebView2 Runtime at %s: %w", client, err)
-	}
-	hr := withHandler(completed, func(h uintptr) uintptr {
-		r, _, _ := proc.Call(1, runtimeType, uintptr(unsafe.Pointer(dataDir)), 0, h)
-		return r
-	})
-	if failed(hr) {
-		return hresultError("creating the WebView2 environment", hr)
-	}
-	return nil
-}
-
-func clientDLL(runtimeDir string) string {
-	arch := "x64"
-	if runtime.GOARCH == "arm64" {
-		arch = "arm64"
-	}
-	p := filepath.Join(runtimeDir, "EBWebView", arch, "EmbeddedBrowserWebView.dll")
-	if _, err := os.Stat(p); err != nil {
-		return ""
-	}
-	return p
-}
-
-// installedClientDLL finds the newest installed runtime, per machine or
-// per user, in the channel order.
-func installedClientDLL() string {
-	for _, channel := range webView2Channels {
-		best, bestVersion := "", []int(nil)
-		for _, root := range []uintptr{hkeyLocalMachine, hkeyCurrentUser} {
-			dir := regString(root, `SOFTWARE\Microsoft\EdgeUpdate\ClientState\`+channel, "EBWebView")
-			if dir == "" {
-				continue
-			}
-			if p := clientDLL(dir); p != "" {
-				if v := parseVersion(filepath.Base(dir)); best == "" || compareVersions(v, bestVersion) > 0 {
-					best, bestVersion = p, v
-				}
-			}
-		}
-		if best != "" {
-			return best
-		}
-	}
-	return ""
-}
-
-func parseVersion(s string) []int {
-	var v []int
-	for _, part := range strings.Split(s, ".") {
-		n, err := strconv.Atoi(part)
-		if err != nil {
-			return nil
-		}
-		v = append(v, n)
-	}
-	return v
-}
-
-func compareVersions(a, b []int) int {
-	for i := 0; i < len(a) || i < len(b); i++ {
-		var x, y int
-		if i < len(a) {
-			x = a[i]
-		}
-		if i < len(b) {
-			y = b[i]
-		}
-		if x != y {
-			if x < y {
-				return -1
-			}
-			return 1
-		}
-	}
-	return 0
-}
-
-// regString reads a string value from the 32-bit view of the registry,
-// where EdgeUpdate records its clients.
-func regString(root uintptr, path, name string) string {
-	var key uintptr
-	if r, _, _ := procRegOpenKeyExW.Call(root, uintptr(unsafe.Pointer(u16(path))), 0, keyQueryValue|keyWow6432Key, uintptr(unsafe.Pointer(&key))); r != 0 {
-		return ""
-	}
-	defer procRegCloseKey.Call(key)
-	var typ, size uint32
-	if r, _, _ := procRegQueryValueExW.Call(key, uintptr(unsafe.Pointer(u16(name))), 0, uintptr(unsafe.Pointer(&typ)), 0, uintptr(unsafe.Pointer(&size))); r != 0 || size == 0 {
-		return ""
-	}
-	buf := make([]uint16, size/2+1)
-	if r, _, _ := procRegQueryValueExW.Call(key, uintptr(unsafe.Pointer(u16(name))), 0, uintptr(unsafe.Pointer(&typ)), uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size))); r != 0 {
-		return ""
-	}
-	return syscall.UTF16ToString(buf)
+	return strings.Join(args, " ")
 }
 
 // regDWORD reads a DWORD value, reporting whether it exists.

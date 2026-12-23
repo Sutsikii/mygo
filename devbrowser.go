@@ -1,9 +1,11 @@
+//go:build mygo_devbrowser && !js
+
 package mygo
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
-	"encoding/json/v2"
 	"io"
 	"log"
 	"net"
@@ -18,36 +20,52 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/internal/bridge"
+	"github.com/egoist/mygo/internal/schemeserve"
 )
 
 // While `mygo dev` runs the app, the app also serves its frontend to
 // regular browsers at MYGO_DEV_BROWSER (a loopback address such as
 // 127.0.0.1:5199), with the bridge in front of every HTML page, so that a
 // browser tab calls Go, streams channels and hears events as a window's
-// page does: its developer tools and extensions work on the real app.
+// page does: the browser's developer tools and extensions work on the
+// real app.
 //
-// The server forwards everything to the dev server (devUrl), or serves the
-// frontend the mygo scheme serves when there is none. Under /__mygo/ it
+// Only the builds of `mygo dev` have this file, which it builds with the
+// mygo_devbrowser tag: other builds link no net/http for it.
+//
+// The server forwards everything to the dev server (devUrl), or serves
+// what the mygo scheme serves when there is none. Under /__mygo/ it
 // serves the bridge (bridge.js), which starts a session for the tab, the
 // messages for the tab as server-sent events (events), takes the tab's
-// messages in POST requests (post), and tells a tab whose app went away
-// that it is back (ping).
+// messages in POST requests (post), as the bridge's fetch transport posts
+// them, and tells a tab whose app went away that it is back (ping).
+//
+// A tab's page is a Window that has no native window: its calls,
+// channels, sources and held events run the code of a window's page, and
+// its messages go to the tab's event stream (Window.pageSink) instead of
+// a web view.
 const devBrowserPath = "/__mygo/"
 
 // devBrowserEnv is how `mygo dev` tells the app where to serve browsers.
 const devBrowserEnv = "MYGO_DEV_BROWSER"
 
-var devBrowser struct {
-	sync.Mutex
-	tabs   map[string]*browserTab
-	nextID int
+func init() {
+	startDevBrowser = serveDevBrowser
+	devTabs = devBrowserTabs
 }
 
-// browserTab is a session of a browser tab: the page that loaded
+var devBrowser struct {
+	sync.Mutex
+	tabs map[string]*browserTab // by secret
+}
+
+// browserTab is the session of a browser tab: the page that loaded
 // bridge.js.
 type browserTab struct {
-	link    *pageLink
-	created time.Time
+	// w is the tab's page, which no native window shows; stand is the
+	// window it stands in for, nil when no window showed a page.
+	w, stand *Window
+	created  time.Time
 
 	mu        sync.Mutex
 	batches   []string      // for the tab, each a JSON array of messages
@@ -59,9 +77,9 @@ type browserTab struct {
 // loading the bridge.
 const unconnectedTabTTL = time.Minute
 
-// startDevBrowser starts the server of browser tabs if `mygo dev` asked
+// serveDevBrowser starts the server of browser tabs, if `mygo dev` asked
 // for one.
-func startDevBrowser() {
+func serveDevBrowser() {
 	addr := os.Getenv(devBrowserEnv)
 	os.Unsetenv(devBrowserEnv) // not meant for child processes
 	if addr == "" || !launchedByDev() {
@@ -103,11 +121,11 @@ func devBrowserHandler() http.Handler {
 		}
 		switch name {
 		case "bridge.js":
-			serveBridge(w)
+			serveTabBridge(w)
 		case "events":
-			serveEvents(w, r)
+			serveTabEvents(w, r)
 		case "post":
-			servePost(w, r)
+			serveTabPost(w, r)
 		case "ping":
 			w.WriteHeader(http.StatusNoContent)
 		default:
@@ -155,17 +173,31 @@ func browserFrontend() http.Handler {
 		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		Protocol.mu.RLock()
-		h := Protocol.handlers[frontendScheme]
-		Protocol.mu.RUnlock()
-		if h == nil {
-			h = frontendHandler()
-		}
+		h := schemeHandler(frontendScheme)
 		iw := &injectingWriter{ResponseWriter: w}
-		h.ServeHTTP(iw, r)
+		req := &schemeserve.Request{
+			Context:       r.Context(),
+			Method:        r.Method,
+			URL:           frontendScheme + "://localhost" + r.URL.RequestURI(),
+			Header:        r.Header,
+			ContentLength: r.ContentLength,
+			RemoteAddr:    "mygo:0",
+		}
+		if r.ContentLength != 0 {
+			req.Body = r.Body
+		}
+		h(tabWriter{iw}, req)
 		iw.finish()
 	})
 }
+
+// tabWriter writes the response of a scheme's handler to a browser.
+type tabWriter struct{ w *injectingWriter }
+
+func (s tabWriter) Header() map[string][]string { return s.w.Header() }
+func (s tabWriter) WriteHeader(code int)        { s.w.WriteHeader(code) }
+func (s tabWriter) Write(b []byte) (int, error) { return s.w.Write(b) }
+func (s tabWriter) Flush()                      { s.w.Flush() }
 
 // devServerProxy forwards requests to the dev server, WebSocket upgrades
 // (hot reload) included, and adds the bridge to its HTML pages.
@@ -180,7 +212,7 @@ func devServerProxy(target *url.URL) http.Handler {
 			r.Out.Header.Del("Accept-Encoding")
 		},
 		ModifyResponse: func(res *http.Response) error {
-			if !isHTML(res.Header) || res.Body == nil {
+			if res.StatusCode != http.StatusOK || !isHTML(res.Header) || res.Body == nil {
 				return nil
 			}
 			b, err := io.ReadAll(res.Body)
@@ -266,8 +298,20 @@ func (w *injectingWriter) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
-// finish sends a buffered page, with the bridge.
+func (w *injectingWriter) Flush() {
+	if w.decided && !w.html {
+		if f, ok := w.ResponseWriter.(http.Flusher); ok {
+			f.Flush()
+		}
+	}
+}
+
+// finish sends a buffered page, with the bridge, or the status of a
+// handler that wrote nothing.
 func (w *injectingWriter) finish() {
+	if !w.decided {
+		w.WriteHeader(http.StatusOK)
+	}
 	if !w.html {
 		return
 	}
@@ -277,52 +321,67 @@ func (w *injectingWriter) finish() {
 	_, _ = w.ResponseWriter.Write(b)
 }
 
-// serveBridge starts a session for a tab and sends it the bridge
-// configured for it.
-func serveBridge(w http.ResponseWriter) {
-	secret := rand.Text()
+// serveTabBridge starts a session for a tab and sends it the bridge
+// configured for it, with the desktop's preferences.
+func serveTabBridge(w http.ResponseWriter) {
+	script := onMainValue(newBrowserTab)
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = io.WriteString(w, script)
+}
+
+// newBrowserTab starts the session of a tab and returns its bridge. Main
+// thread only.
+func newBrowserTab() string {
 	// Calls report the first window that shows a page as theirs, so that
 	// CallerWindow, dialogs attached to it, Emit and the window controls
-	// work as in that window.
-	var win *Window
+	// work as in that window. CallerPage is the tab's own page, so that
+	// EmitPage answers the tab.
+	var stand *Window
 	for _, x := range Windows() {
-		if x.content == nil && !x.IsDestroyed() {
-			win = x
+		if !x.content && !x.IsDestroyed() {
+			stand = x
 			break
 		}
 	}
-	tab := &browserTab{created: time.Now(), wake: make(chan struct{}, 1)}
+	tw := &Window{secret: rand.Text(), trusted: true}
+	tw.pg = &Page{tw}
+	ctx := context.Background()
+	if stand != nil {
+		ctx = context.WithValue(ctx, callerKey{}, stand)
+	}
+	tw.pageCtx, tw.pageCancel = context.WithCancel(context.WithValue(ctx, pageKey{}, tw.pg))
+	t := &browserTab{w: tw, stand: stand, created: time.Now(), wake: make(chan struct{}, 1)}
+	tw.pageSink = t.deliver
+
 	devBrowser.Lock()
-	devBrowser.nextID++
-	name := "browser tab " + strconv.Itoa(devBrowser.nextID)
-	tab.link = newPageLink(win, name, tab.deliver)
 	if devBrowser.tabs == nil {
 		devBrowser.tabs = map[string]*browserTab{}
 	}
-	devBrowser.tabs[secret] = tab
+	devBrowser.tabs[tw.secret] = t
 	devBrowser.Unlock()
 
 	id := 0
-	if win != nil {
-		id = win.id
+	if stand != nil {
+		id = stand.id
 	}
-	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = io.WriteString(w, bridge.Script(bridge.Config{
+	return bridge.BrowserScript() + "\n" + bridge.Script(bridge.Config{
 		Platform: jsPlatform(),
 		WindowID: id,
 		Version:  Version,
-		Secret:   secret,
+		Secret:   tw.secret,
+		Locale:   App.Locale(),
+		Dir:      appDir(),
 		Endpoint: devBrowserPath,
-	}))
+	}) + "\n" + preferencesScript()
 }
 
 // deliver queues a batch of messages, a __mygo.receive([...]) script, for
-// the tab.
+// the tab. Main thread only, as Window.flush.
 func (t *browserTab) deliver(js string) {
-	batch := strings.TrimSuffix(strings.TrimPrefix(js, receivePrefix[:len(receivePrefix)-1]), receiveSuffix[1:])
+	batch := strings.TrimSuffix(strings.TrimPrefix(js, "__mygo.receive("), ")")
 	t.mu.Lock()
-	t.batches = append(t.batches, batch)
+	t.batches = append(t.batches, strings.Clone(batch))
 	t.mu.Unlock()
 	select {
 	case t.wake <- struct{}{}:
@@ -330,27 +389,28 @@ func (t *browserTab) deliver(js string) {
 	}
 }
 
-func lookupTab(r *http.Request) *browserTab {
+func lookupTab(r *http.Request) (string, *browserTab) {
+	secret := r.URL.Query().Get("s")
 	devBrowser.Lock()
 	defer devBrowser.Unlock()
-	return devBrowser.tabs[r.URL.Query().Get("s")]
+	return secret, devBrowser.tabs[secret]
 }
 
 // endTab ends the session of a tab, as a window's page ends when it
-// navigates: its calls are canceled and its channels closed.
+// navigates: its calls are canceled and its channels and sources closed.
 func endTab(secret string, t *browserTab) {
 	devBrowser.Lock()
 	if devBrowser.tabs[secret] == t {
 		delete(devBrowser.tabs, secret)
 	}
 	devBrowser.Unlock()
-	t.link.end()
+	t.w.destroyed.Store(true)
+	t.w.pageCancel()
 }
 
-// serveEvents streams the messages for a tab, until it goes away.
-func serveEvents(w http.ResponseWriter, r *http.Request) {
-	secret := r.URL.Query().Get("s")
-	t := lookupTab(r)
+// serveTabEvents streams the messages for a tab, until it goes away.
+func serveTabEvents(w http.ResponseWriter, r *http.Request) {
+	secret, t := lookupTab(r)
 	if t == nil {
 		// Unknown, e.g. from before mygo dev rebuilt the app: 204 stops
 		// EventSource from reconnecting, and the tab reloads.
@@ -405,41 +465,30 @@ func serveEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// servePost takes the messages of a tab, a JSON array of the strings its
-// bridge posted, in order.
-func servePost(w http.ResponseWriter, r *http.Request) {
+// serveTabPost takes a batch of the tab's messages, a line each with the
+// tab's secret, as the bridge's fetch transport posts them (bridge.IPC),
+// and hands them to the tab's page on the main thread, in order.
+func serveTabPost(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	secret := r.URL.Query().Get("s")
-	t := lookupTab(r)
+	_, t := lookupTab(r)
 	if t == nil {
 		http.Error(w, "unknown session", http.StatusGone)
 		return
 	}
-	var msgs []string
-	if err := json.UnmarshalRead(r.Body, &msgs); err != nil {
-		http.Error(w, "malformed messages", http.StatusBadRequest)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "cannot read the messages", http.StatusBadRequest)
 		return
 	}
-	for _, msg := range msgs {
-		msg, ok := strings.CutPrefix(msg, secret)
-		if !ok {
-			continue
+	postMain(func() {
+		for line := range strings.SplitSeq(string(body), "\n") {
+			t.w.handleMessage(line)
 		}
-		var m linkMessage
-		if t.link.receive(msg, true, &m) {
-			continue
-		}
-		// The rest concerns a window: a tab has no title bar to drag or
-		// files dropped from the system.
-		if m.T == "dom-ready" {
-			t.link.ready()
-			postMain(t.link.flush)
-		}
-	}
+	})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -447,35 +496,36 @@ func servePost(w http.ResponseWriter, r *http.Request) {
 // never connected, e.g. pages closed while they loaded.
 func sweepBrowserTabs() {
 	for range time.Tick(unconnectedTabTTL / 2) {
-		var stale map[string]*browserTab
-		devBrowser.Lock()
-		for secret, t := range devBrowser.tabs {
-			t.mu.Lock()
-			old := !t.connected && time.Since(t.created) > unconnectedTabTTL
-			t.mu.Unlock()
-			if old {
-				if stale == nil {
-					stale = map[string]*browserTab{}
-				}
-				stale[secret] = t
-			}
-		}
-		devBrowser.Unlock()
-		for secret, t := range stale {
-			endTab(secret, t)
-		}
+		sweepTabs(time.Now())
 	}
 }
 
-// browserTabsOf returns the links of the tabs whose calls report w as
-// theirs; with all, those of every tab.
-func browserTabsOf(w *Window, all bool) []*pageLink {
+// sweepTabs ends the sessions of the tabs that did not connect by now.
+func sweepTabs(now time.Time) {
+	stale := map[string]*browserTab{}
+	devBrowser.Lock()
+	for secret, t := range devBrowser.tabs {
+		t.mu.Lock()
+		if !t.connected && now.Sub(t.created) > unconnectedTabTTL {
+			stale[secret] = t
+		}
+		t.mu.Unlock()
+	}
+	devBrowser.Unlock()
+	for secret, t := range stale {
+		endTab(secret, t)
+	}
+}
+
+// devBrowserTabs returns the pages of the tabs that stand in for w, or of
+// every tab for nil.
+func devBrowserTabs(w *Window) []*Window {
 	devBrowser.Lock()
 	defer devBrowser.Unlock()
-	var out []*pageLink
+	var out []*Window
 	for _, t := range devBrowser.tabs {
-		if all || t.link.w == w {
-			out = append(out, t.link)
+		if w == nil || t.stand == w {
+			out = append(out, t.w)
 		}
 	}
 	return out

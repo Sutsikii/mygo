@@ -13,7 +13,9 @@ import (
 
 // Files dragged over native UI come through OLE drag and drop: the
 // surface's window is a drop target, which tells the source whether the
-// content takes the files where they are.
+// content takes the files where they are. Over the page of a web view
+// that nothing the content painted covers, the page takes the drag
+// instead, through its composition controller, as it would its own.
 
 var (
 	procOleInitialize    = ole32.NewProc("OleInitialize")
@@ -51,6 +53,8 @@ type dropTarget struct {
 	drag       *platform.DataDragEvent
 	formats    map[transfer.Format]uint16
 	legacyLink bool
+	// page is the web view whose page has the drag.
+	page *window
 }
 
 // formatEtc is FORMATETC.
@@ -102,15 +106,20 @@ func initDropTarget() {
 		// DragEnter(data, keys, point, effect)
 		syscall.NewCallback(func(this, data, keys, pt, effect uintptr) uintptr {
 			t := target(this)
-			t.enter(data, *(*uint32)(native(effect)), keys)
-			t.over(keys, pt, effect)
+			allowed := *(*uint32)(native(effect))
+			t.enter(data, allowed, keys)
+			if !t.overPage(keys, pt, effect) {
+				t.over(keys, pt, effect)
+			}
 			t.helperEnter(data, pt, effect)
 			return sOK
 		}),
 		// DragOver(keys, point, effect)
 		syscall.NewCallback(func(this, keys, pt, effect uintptr) uintptr {
 			t := target(this)
-			t.over(keys, pt, effect)
+			if !t.overPage(keys, pt, effect) {
+				t.over(keys, pt, effect)
+			}
 			if t.helper != 0 {
 				p := point{int32(uint32(pt)), int32(uint32(pt >> 32))}
 				comCall(t.helper, 5, uintptr(unsafe.Pointer(&p)), uintptr(*(*uint32)(native(effect))))
@@ -123,7 +132,9 @@ func initDropTarget() {
 			if t.helper != 0 {
 				comCall(t.helper, 4)
 			}
-			t.s.send(platform.SurfaceEvent{Kind: platform.DataDragLeave, Drag: &platform.DataDragEvent{}})
+			if !t.leavePage() {
+				t.s.send(platform.SurfaceEvent{Kind: platform.DataDragLeave, Drag: &platform.DataDragEvent{}})
+			}
 			t.leave()
 			return sOK
 		}),
@@ -133,8 +144,22 @@ func initDropTarget() {
 			if t.data != data {
 				t.enter(data, *(*uint32)(native(effect)), keys)
 			}
-			t.over(keys, pt, effect)
-			t.drop(data, pt, effect)
+			if v := t.pageAt(pt); v != nil {
+				if v != t.page {
+					t.overPage(keys, pt, effect) // enters it
+				}
+				comCall(v.comp3, comp3Drop, data, keys, v.pagePoint(pt), effect)
+				t.page = nil
+			} else {
+				t.leavePage()
+				t.over(keys, pt, effect)
+				t.drop(data, keys, pt, effect)
+				// A failed native read or a declined preflight can end without
+				// a DataDrop or a DragLeave. Finish observing that drag as well.
+				if t.drag != nil && t.drag.TrackHover && *(*uint32)(native(effect)) == dropEffectNone {
+					t.s.send(platform.SurfaceEvent{Kind: platform.DataDragLeave, Drag: &platform.DataDragEvent{}})
+				}
+			}
 			if t.helper != 0 {
 				p := point{int32(uint32(pt)), int32(uint32(pt >> 32))}
 				comCall(t.helper, 6, data, uintptr(unsafe.Pointer(&p)), uintptr(*(*uint32)(native(effect))))
@@ -163,6 +188,56 @@ func (s *surface) revokeFileDrops() {
 	}
 }
 
+// overPage passes the drag at a point of the screen on to the page of the
+// web view there, if one takes it, and reports whether one does: entering
+// it, the content hears that the drag left, and leaving it, the page.
+func (t *dropTarget) overPage(keys, pt, effect uintptr) bool {
+	v := t.pageAt(pt)
+	if v == t.page {
+		if v == nil {
+			return false
+		}
+		comCall(v.comp3, comp3DragOver, keys, v.pagePoint(pt), effect)
+		return true
+	}
+	if !t.leavePage() {
+		t.s.send(platform.SurfaceEvent{Kind: platform.DataDragLeave, Drag: &platform.DataDragEvent{}})
+	}
+	if v == nil {
+		return false
+	}
+	t.page = v
+	comCall(v.comp3, comp3DragEnter, t.data, keys, v.pagePoint(pt), effect)
+	return true
+}
+
+// pageAt returns the web view whose page takes a drag at a point of the
+// screen, if one does.
+func (t *dropTarget) pageAt(pt uintptr) *window {
+	if t.data == 0 {
+		return nil
+	}
+	v := t.s.webViewAt(t.s.screenDIP(pt))
+	if v == nil || v.comp3 == 0 { // a runtime older than drags into pages
+		return nil
+	}
+	return v
+}
+
+// leavePage tells the page that had the drag that it left, and reports
+// whether one had it.
+func (t *dropTarget) leavePage() bool {
+	v := t.page
+	t.page = nil
+	if v == nil {
+		return false
+	}
+	if !v.closed && v.comp3 != 0 {
+		comCall(v.comp3, comp3DragLeave)
+	}
+	return true
+}
+
 // over answers whether the content takes the files dragged to a point of
 // the screen, by the effect it lets the drop have.
 func (t *dropTarget) over(keys, pt, effect uintptr) {
@@ -180,9 +255,9 @@ func (t *dropTarget) over(keys, pt, effect uintptr) {
 	} else if keys&4 != 0 {
 		d.Offer.Suggested = transfer.Move
 	}
-	if x, y := t.s.screenDIP(pt); t.s.send(platform.SurfaceEvent{Kind: platform.DataDragOver, X: x, Y: y, Drag: d}) {
-		*(*uint32)(native(effect)) = uint32(d.Operation)
-	} else if d.HasFiles && allowed&dropEffectLink != 0 && allowed&(dropEffectCopy|dropEffectMove) == 0 && t.s.fileDragOver(x, y) {
+	if x, y := t.s.screenDIP(pt); t.s.send(platform.SurfaceEvent{Kind: platform.DataDragOver, X: x, Y: y, Mods: oleMods(keys), Drag: d}) {
+		*(*uint32)(native(effect)) = oleEffect(allowed, d.Operation, d.Resolved)
+	} else if !d.Refused && d.HasFiles && allowed&dropEffectLink != 0 && allowed&(dropEffectCopy|dropEffectMove) == 0 && t.s.fileDragOver(x, y) {
 		// Preserve the pre-existing file-only link fallback. Serialized
 		// destinations and new sources continue to negotiate copy/move.
 		t.legacyLink = true
@@ -208,7 +283,7 @@ func (t *dropTarget) helperEnter(data, pt, effect uintptr) {
 	p := point{int32(uint32(pt)), int32(uint32(pt >> 32))}
 	comCall(t.helper, 3, t.s.hwnd, data, uintptr(unsafe.Pointer(&p)), uintptr(*(*uint32)(native(effect))))
 }
-func (t *dropTarget) drop(data, pt, effect uintptr) {
+func (t *dropTarget) drop(data, keys, pt, effect uintptr) {
 	if t.legacyLink {
 		*(*uint32)(native(effect)) = 0
 		x, y := t.s.screenDIP(pt)
@@ -218,7 +293,8 @@ func (t *dropTarget) drop(data, pt, effect uintptr) {
 		return
 	}
 	d := t.drag
-	if d == nil || *(*uint32)(native(effect)) == 0 {
+	allowed := *(*uint32)(native(effect))
+	if d == nil || allowed == 0 {
 		return
 	}
 	*(*uint32)(native(effect)) = 0
@@ -253,8 +329,13 @@ func (t *dropTarget) drop(data, pt, effect uintptr) {
 				}
 				b = buf
 				switch id {
+				case cfDIB, cfDIBV5:
+					b, err = dibToPNG(buf)
+					if err != nil {
+						return
+					}
 				case cfUnicodeText:
-					b = []byte(oleText(buf))
+					b = []byte(unicodeTextToLF(oleText(buf)))
 				case uint16(cfHTML):
 					text := string(buf)
 					start, end := htmlOffset(text, "StartFragment:"), htmlOffset(text, "EndFragment:")
@@ -273,9 +354,48 @@ func (t *dropTarget) drop(data, pt, effect uintptr) {
 		d.Data = transfer.New(transfer.NewItem(reps...))
 	}
 	x, y := t.s.screenDIP(pt)
-	if t.s.send(platform.SurfaceEvent{Kind: platform.DataDrop, X: x, Y: y, Drag: d, Files: nativeFiles}) {
-		*(*uint32)(native(effect)) = uint32(d.Operation)
+	if t.s.send(platform.SurfaceEvent{Kind: platform.DataDrop, X: x, Y: y, Mods: oleMods(keys), Drag: d, Files: nativeFiles}) {
+		*(*uint32)(native(effect)) = oleEffect(allowed, d.Operation, d.Resolved)
 	}
+}
+
+func oleMods(keys uintptr) platform.Modifiers {
+	var m platform.Modifiers
+	if keys&4 != 0 {
+		m |= platform.ModShift
+	}
+	if keys&8 != 0 {
+		m |= platform.ModCtrl
+	}
+	if keys&32 != 0 {
+		m |= platform.ModAlt
+	}
+	return m
+}
+
+// oleEffect maps a negotiated operation back to an effect OLE allows. For an
+// in-process drag whose LocalOperations exceed Operations, fall back to an
+// allowed effect so OLE completes the drop instead of cancelling it.
+func oleEffect(allowed uint32, op transfer.Operation, resolved bool) uint32 {
+	eff := uint32(op)
+	if eff == dropEffectNone {
+		return dropEffectNone
+	}
+	if eff&allowed != 0 {
+		return eff & allowed
+	}
+	if resolved {
+		if allowed&dropEffectCopy != 0 {
+			return dropEffectCopy
+		}
+		if allowed&dropEffectMove != 0 {
+			return dropEffectMove
+		}
+		if allowed&dropEffectLink != 0 {
+			return dropEffectLink
+		}
+	}
+	return dropEffectNone
 }
 
 // acceptEffect returns the effect of a drop the content takes, of those
@@ -317,6 +437,9 @@ func droppedPaths(data uintptr) []string {
 		return nil
 	}
 	defer procReleaseStgMedium.Call(uintptr(unsafe.Pointer(&m)))
+	if m.Tymed != tymedHGlobal || m.Handle == 0 {
+		return nil
+	}
 	return droppedHDropPaths(m.Handle)
 }
 

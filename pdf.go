@@ -38,8 +38,12 @@ type Margins struct{ Top, Right, Bottom, Left float64 }
 // (the page's print style sheets apply) on pages of the given size:
 //
 //	pdf, err := win.Page().PrintToPDF(mygo.PDFOptions{PageSize: mygo.PageA4, Background: true})
+//
+// The PDF's text copies and searches as the page's: on macOS, where the
+// PDFs WebKit prints name radicals for many Chinese characters, as ⼈
+// (U+2F08) for 人, PrintToPDF puts back the characters the fonts draw.
 func (p *Page) PrintToPDF(opts PDFOptions) ([]byte, error) {
-	if p.w.content != nil {
+	if p.w.content {
 		return nil, errNoPage
 	}
 	size := opts.PageSize
@@ -55,17 +59,29 @@ func (p *Page) PrintToPDF(opts PDFOptions) ([]byte, error) {
 		MarginTop: m.Top, MarginRight: m.Right, MarginBottom: m.Bottom, MarginLeft: m.Left,
 		Background: opts.Background,
 	}
-	type result struct {
-		pdf []byte
-		err error
-	}
-	ch := make(chan result, 1)
-	p.w.do(func(n platform.Window) {
-		n.PrintToPDF(pdfOpts, func(pdf []byte, err error) { deliver(ch, result{pdf, err}) })
-	})
 	if p.w.IsDestroyed() {
 		return nil, errDestroyed
 	}
-	r := await(ch)
-	return r.pdf, r.err
+	var pdf []byte
+	r := nativeCall(func(done func(nativeResult)) {
+		if p.w.IsDestroyed() {
+			done(nativeResult{err: errDestroyed})
+			return
+		}
+		ran := false
+		p.w.do(func(n platform.Window) {
+			ran = true
+			n.PrintToPDF(pdfOpts, func(b []byte, err error) {
+				pdf = b
+				done(nativeResult{err: err})
+			})
+		})
+		if !ran {
+			done(nativeResult{err: errDestroyed})
+		}
+	})
+	if r.err != nil {
+		return nil, r.err
+	}
+	return fixPrintedPDF(pdf), nil
 }

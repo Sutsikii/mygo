@@ -1,7 +1,6 @@
 package mygo
 
 import (
-	"crypto/rand"
 	"errors"
 	"image"
 	"image/draw"
@@ -22,13 +21,16 @@ var errDragBusy = errors.New("mygo: a native data drag is already active")
 // random token can resolve a Go value only inside this process and only
 // for this session; native data never contains a Go pointer.
 type dataSource struct {
-	w          *Window
-	token      string
-	data       transfer.Data
-	local      any
-	done       func(transfer.Result)
-	finished   bool
-	operations transfer.Operation
+	w               *Window
+	token           string
+	data            transfer.Data
+	local           any
+	done            func(transfer.Result)
+	finished        bool
+	escaped         bool // canceled by the core: CancelDataDrag or destruction
+	operations      transfer.Operation
+	localOperations transfer.Operation
+	localDroppedOp  transfer.Operation
 }
 
 var activeDataDrag *dataSource
@@ -71,11 +73,23 @@ func (w *Window) startDataDragPrepared(data transfer.Data, local any, options Dr
 	if operations == transfer.None {
 		return errors.New("mygo: no supported drag operation")
 	}
-	src := &dataSource{w: w, token: rand.Text(), data: data.Snapshot(), local: local, done: options.Done, operations: operations}
+	localOperations := operations
+	if options.LocalOperations != transfer.None {
+		localOperations = options.LocalOperations.Allowed()
+		if localOperations == transfer.None {
+			return errors.New("mygo: no supported local drag operation")
+		}
+	}
+	src := &dataSource{
+		w: w, token: randomText(), data: data.Snapshot(), local: local,
+		done: options.Done, operations: operations, localOperations: localOperations,
+	}
 	activeDataDrag = src
-	req := platform.DragRequest{Data: src.data, Session: src.token, Operations: operations,
+	req := platform.DragRequest{
+		Data: src.data, Session: src.token, Operations: operations, LocalOperations: localOperations,
 		X: x, Y: y, Preview: pix, Width: width, Height: height,
-		HotX: options.Hotspot.X, HotY: options.Hotspot.Y, Done: src.finish}
+		HotX: options.Hotspot.X, HotY: options.Hotspot.Y, Done: src.finish,
+	}
 	// OLE tracks in a nested event loop. Enter it after the input callback
 	// returns, so UI input and frames are never suspended halfway through.
 	postMain(func() {
@@ -83,7 +97,7 @@ func (w *Window) startDataDragPrepared(data transfer.Data, local any, options Dr
 			return
 		}
 		if w.native == nil {
-			src.finish(transfer.Result{Canceled: true})
+			src.finish(transfer.Result{Canceled: true, Escaped: true, Point: cursorPoint()})
 			return
 		}
 		w.conn.Surface.StartDataDrag(req)
@@ -113,8 +127,17 @@ func (s *dataSource) finish(result transfer.Result) {
 		return
 	}
 	s.finished = true
-	if op := result.Operation; op != transfer.None && ((op != transfer.Copy && op != transfer.Move) || op&s.operations == 0) {
-		result = transfer.Result{Err: errors.New("mygo: destination returned a disallowed drag operation")}
+	allowed := s.operations
+	if s.localDroppedOp != transfer.None {
+		// Windows OLE and GTK only carry one source mask, so an in-process
+		// drop may reply with the external mask while executing LocalOperations.
+		if result.Err == nil && !result.Canceled && result.Operation != transfer.None {
+			result.Operation = s.localDroppedOp
+		}
+		allowed = s.localOperations
+	}
+	if op := result.Operation; op != transfer.None && ((op != transfer.Copy && op != transfer.Move) || op&allowed == 0) {
+		result = transfer.Result{Point: result.Point, Err: errors.New("mygo: destination returned a disallowed drag operation")}
 	}
 	if result.Err != nil || result.Canceled {
 		result.Operation = transfer.None
@@ -122,6 +145,7 @@ func (s *dataSource) finish(result transfer.Result) {
 	if result.Operation == transfer.None && result.Err == nil {
 		result.Canceled = true
 	}
+	result.Escaped = result.Canceled && (result.Escaped || s.escaped)
 	if activeDataDrag == s {
 		activeDataDrag = nil
 	}
@@ -137,11 +161,18 @@ func (w *Window) cancelDataDrag() {
 		// Invalidate the registry before callbacks or a native cancel can
 		// reenter. The backend may report completion later; finish is once.
 		activeDataDrag = nil
+		s.escaped = true
 		if w.conn != nil {
 			w.conn.Surface.CancelDataDrag()
 		}
-		s.finish(transfer.Result{Canceled: true})
+		s.finish(transfer.Result{Canceled: true, Escaped: true, Point: cursorPoint()})
 	}
+}
+
+// cursorPoint is where a drag the core ends itself ended.
+func cursorPoint() image.Point {
+	p := backend().Screen().CursorPoint()
+	return image.Point{X: p.X, Y: p.Y}
 }
 
 func resolveDataDrag(d *platform.DataDragEvent) {
@@ -156,5 +187,17 @@ func resolveDataDrag(d *platform.DataDragEvent) {
 		d.Local, d.Data = s.local, s.data
 		d.Resolved = true
 		d.Offer.Formats = s.data.Formats()
+		if s.localOperations != s.operations && !d.NativeLocalOperations {
+			d.Offer.Operations = s.localOperations
+		}
+	}
+}
+
+func recordLocalDrop(d *platform.DataDragEvent) {
+	if d == nil || !d.Resolved || d.Operation == transfer.None {
+		return
+	}
+	if s := activeDataDrag; s != nil && d.Session != "" && s.token == d.Session {
+		s.localDroppedOp = d.Operation
 	}
 }

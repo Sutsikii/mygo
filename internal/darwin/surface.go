@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin && !ios
 
 package darwin
 
@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"image"
 	pngenc "image/png"
-	"runtime"
+	"math"
+	"slices"
+	"strings"
 	"structs"
 	"sync"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
 
+	"github.com/egoist/mygo/internal/pacing"
 	"github.com/egoist/mygo/internal/platform"
 	"github.com/egoist/mygo/transfer"
 )
@@ -41,21 +44,33 @@ type cgRect struct {
 const nsNotFound = uint(1<<63 - 1)
 
 var (
-	surfaceOnce        sync.Once
-	msgConvertRectView func(obj id, sel objc.SEL, r NSRect, view id) NSRect
-	msgInitTracking    func(obj id, sel objc.SEL, r NSRect, options uint, owner, info id) id
-	msgTimer           func(cls id, sel objc.SEL, interval float64, target id, selector objc.SEL, info id, repeats bool) id
-	cgColorSpaceSRGB   uintptr
-	cgImageCreate      uintptr
-	cgImageRelease     uintptr
-	cgProviderCreate   uintptr
-	cgProviderRelease  uintptr
-	cfDataCreate       uintptr
+	surfaceOnce       sync.Once
+	msgInitTracking   func(obj id, sel objc.SEL, r NSRect, options uint, owner, info id) id
+	msgTimer          func(cls id, sel objc.SEL, interval float64, target id, selector objc.SEL, info id, repeats bool) id
+	cgColorSpaceSRGB  uintptr
+	cgImageCreate     uintptr
+	cgImageRelease    uintptr
+	cgProviderCreate  uintptr
+	cgProviderRelease uintptr
+	cfDataCreate      uintptr
+	// Read the keyboard type from each event, so an external ISO keyboard
+	// does not inherit the built-in keyboard's ANSI mapping.
+	cgEventGetIntegerValueField func(event uintptr, field uint32) int64
+	kbGetLayoutType             func(keyboardType int16) uint32
+	lmGetKbdType                func() uint8
 
 	// caPass counts the passes of the main run loop, past Core Animation's
 	// commit of each: frames drawn in the same pass go into the same
-	// transaction.
+	// transaction. Only the passes after a frame are counted (armPass):
+	// a frame's pass is all updateLayer compares.
 	caPass uint64 = 1
+	// caPassArmed tells that an observer will count the end of this pass.
+	caPassArmed bool
+	// caPassCallout is the observer's callback, made once (purego callbacks
+	// are never freed), and observerCreate and addObserver what arms it.
+	caPassCallout  uintptr
+	observerCreate func(alloc uintptr, activities uint, repeats bool, order int, callout, ctx uintptr) uintptr
+	addObserver    func(rl, observer, mode uintptr)
 )
 
 const (
@@ -68,11 +83,6 @@ const (
 
 func loadSurface() {
 	surfaceOnce.Do(func() {
-		stret := msgSendAddr
-		if runtime.GOARCH == "amd64" {
-			stret = mustDlsym(libObjC, "objc_msgSend_stret")
-		}
-		purego.RegisterFunc(&msgConvertRectView, stret)
 		purego.RegisterFunc(&msgInitTracking, msgSendAddr)
 		purego.RegisterFunc(&msgTimer, msgSendAddr)
 		cgImageCreate = mustDlsym(libCG, "CGImageCreate")
@@ -80,20 +90,46 @@ func loadSurface() {
 		cgProviderCreate = mustDlsym(libCG, "CGDataProviderCreateWithCFData")
 		cgProviderRelease = mustDlsym(libCG, "CGDataProviderRelease")
 		cfDataCreate = mustDlsym(libCF, "CFDataCreate")
+		purego.RegisterLibFunc(&cgEventGetIntegerValueField, libCG, "CGEventGetIntegerValueField")
+		purego.RegisterLibFunc(&kbGetLayoutType, libCarbon, "KBGetLayoutType")
+		purego.RegisterLibFunc(&lmGetKbdType, libCarbon, "LMGetKbdType")
 		p := mustDlsym(libCG, "kCGColorSpaceSRGB")
 		name := **(**uintptr)(unsafe.Pointer(&p))
 		cgColorSpaceSRGB, _, _ = purego.SyscallN(mustDlsym(libCG, "CGColorSpaceCreateWithName"), name)
 		// An observer after Core Animation's counts the transactions it
-		// committed.
-		var observerCreate func(alloc uintptr, activities uint, repeats bool, order int, callout, ctx uintptr) uintptr
-		var addObserver func(rl, observer, mode uintptr)
+		// committed (armPass).
 		purego.RegisterLibFunc(&observerCreate, libCF, "CFRunLoopObserverCreate")
 		purego.RegisterLibFunc(&addObserver, libCF, "CFRunLoopAddObserver")
-		passed := purego.NewCallback(func(observer, activity, info uintptr) { caPass++ })
-		if o := observerCreate(0, cfRunLoopBeforeWaiting|cfRunLoopExit, true, caCommitOrder+1, passed, 0); o != 0 {
-			addObserver(cfRunLoopGetMain(), o, kCFRunLoopCommonModes)
-		}
+		caPassCallout = purego.NewCallback(func(observer, activity, info uintptr) {
+			caPass++
+			caPassArmed = false
+		})
 	})
+}
+
+// armPass has the end of this pass of the main run loop counted (caPass),
+// once: a frame drawn in it calls it.
+//
+// 🔴 The observer is not left on the run loop, and that is what keeps an idle
+// window idle. Its callout is Go, so every pass it sees enters Go from the
+// run loop: the main thread takes a P and wakes another thread, and sysmon
+// stays awake polling. AppKit's launch measurement wakes the main run loop
+// some 70 times a second for as long as an app runs, so a repeating
+// observer turned an idle window into 2,000 context switches a second, four
+// times a web view's, where a one-shot one armed by frames costs nothing
+// once they stop.
+func armPass() {
+	if caPassArmed || caPassCallout == 0 {
+		return
+	}
+	o := observerCreate(0, cfRunLoopBeforeWaiting|cfRunLoopExit, false, caCommitOrder+1, caPassCallout, 0)
+	if o == 0 {
+		return
+	}
+	addObserver(cfRunLoopGetMain(), o, kCFRunLoopCommonModes)
+	// The run loop holds it until it fires, and lets it go then.
+	cfRelease(o)
+	caPassArmed = true
 }
 
 type surface struct {
@@ -105,22 +141,59 @@ type surface struct {
 	// and due is whether its next tick draws one. Without a display link,
 	// a timer paces frames at the display's rate: timing is true while
 	// one is due. lastFrame is when the last frame began, and framePass
-	// the pass of the run loop that drew it (caPass).
+	// the pass of the run loop that drew it (caPass); resized tells that
+	// the view changed size or scale since.
 	linkRunning bool
 	due         bool
-	timing      bool
-	lastFrame   time.Time
-	framePass   uint64
-	cursor      platform.Cursor
-	inside      bool
-	ctrlClick   bool // the primary button is down for a Control-click
+	fps         float64 // asked for with SetFrameRate, 0 for the display's
+	links       int     // display links made, for tests (TestSurfaceLinks)
+	// deferred tells that the content left the last paced frame to draw
+	// later (FrameNow): the link keeps running meanwhile. soon tells that
+	// a frame waits for the backend's queue (drawSoon), asked for after
+	// the frame that began at soonAfter, and drawn that the content's
+	// first frame reached the surface (FirstFrame).
+	deferred  bool
+	timing    bool
+	soon      bool
+	drawn     bool
+	resized   bool
+	lastFrame time.Time
+	soonAfter time.Time
+	framePass uint64
+	cursor    platform.Cursor
+	inside    bool
+	swipe     swipeTrack
+	gesture   scrollGesture
+	// capture gives the content every key pressed first (CaptureKeys).
+	capture bool
+	// secondaryClick is set while the primary button is down for a secondary
+	// click: a Control-click, or a press of the secondary button that an event
+	// tap posted again as a primary one.
+	secondaryClick bool
 
-	// input is the state of the text input with the keyboard; marked is
-	// the input method's composition and markedSel its selection in it.
-	input     platform.TextInputState
-	marked    string
-	markedSel nsRange
-	keyDown   bool // in interpretKeyEvents: text typed with the key
+	// input is the state of the text input with the keyboard; blurred keeps
+	// the last active state while the window lost key status (for example
+	// when the macOS Character Viewer panel opens) but this view is still
+	// first responder, so NSTextInputClient queries and insertText: still
+	// reach the focused text element. marked is the input method's
+	// composition and markedSel its selection in it.
+	input      platform.TextInputState
+	blurred    platform.TextInputState
+	asciiInput bool
+	// asciiSource is the input source the user had before an ASCII field
+	// took the keyboard, which it puts back as it leaves.
+	asciiSource uintptr
+	marked      string
+	markedSel   nsRange
+	keyDown     bool // in interpretKeyEvents: text typed with the key
+	// withheld is the key keyDown: kept from the content while the input
+	// method composed, or Backspace, during interpretKeyEvents:
+	// doCommandBySelector: sends it if the input method ends the
+	// composition and passes the key on.
+	withheld *platform.SurfaceEvent
+	// refused: the content left the composition set in
+	// interpretKeyEvents, given up once it returns.
+	refused bool
 
 	// Accessibility: whether the content describes its frames, the last
 	// tree, the elements of its nodes and those at the top (an NSArray).
@@ -129,8 +202,29 @@ type surface struct {
 	elements      map[uint64]*accessElement
 	topLevel      id
 	updating      bool
+	accessPending *platform.AccessTree
+	accessDead    bool
 	dataDrag      *macDataSource
 	dragOperation transfer.Operation
+	// dragFiles are the paths of the files dragged over the surface, read
+	// once per pasteboard and change count (dragFilesPB, dragFilesChange).
+	dragFilesPB     id
+	dragFilesChange int
+	dragFiles       []string
+	// pageDrag is the web view the drag came in over last, if any: its
+	// page takes the drag, and hears the rest of it (webViewAtDrag).
+	// pageDropped says the drop came, and the page took it: the rest of the
+	// drag (concludeDragOperation:) is the page's, but draggingExited:
+	// after it is AppKit's afterthought, not the page's.
+	pageDrag    *window
+	pageDropped bool
+	// placed are where the content shows the window's web views, under
+	// it (webview.go).
+	placed []platform.WebViewPlacement
+	// glass are the system's glass views by element, under the content
+	// and above the web views; glassShown is their order, bottom to top.
+	glass      map[uint64]id
+	glassShown []id
 }
 
 func (w *window) createSurface(content NSRect) {
@@ -143,21 +237,114 @@ func (w *window) createSurface(content NSRect) {
 	layer := send(s.view, "layer")
 	send(layer, "setContentsGravity:", uintptr(nsString("resize")))
 	// Tracking for hover, inside the visible part of the view.
-	const options = 0x01 | 0x02 | 0x04 | 0x40 | 0x200 // entered/exited, moved, cursor update, active app, visible rect
+	options := uint(0x01 | 0x02 | 0x04 | 0x40 | 0x200) // entered/exited, moved, cursor update, active app, visible rect
+	if w.opts.Panel || w.opts.Flyout != nil || !w.opts.Focusable {
+		options = options&^0x40 | 0x80 // active always: panels, flyouts and non-focusable windows never make the app active
+	}
 	s.tracking = msgInitTracking(send(class("NSTrackingArea"), "alloc"), sel("initWithRect:options:owner:userInfo:"), NSRect{}, options, s.view, 0)
 	send(s.view, "addTrackingArea:", uintptr(s.tracking))
 	if respondsTo(s.view, "displayLinkWithTarget:selector:") {
-		s.link = retain(send(s.view, "displayLinkWithTarget:selector:", uintptr(s.view), uintptr(sel("mygoTick:"))))
-		send(s.link, "setPaused:", 1)
-		send(s.link, "addToRunLoop:forMode:", uintptr(send(class("NSRunLoop"), "mainRunLoop")), kCFRunLoopCommonModes)
+		s.newLink()
 	}
 	// Files dragged from other apps.
 	send(s.view, "registerForDraggedTypes:", uintptr(nsArray(nsString("public.file-url"))))
 	w.surface = s
 	w.b.bySurface[s.view] = s
+	w.b.watchCommandKeyUps()
+}
+
+// commandKeyUps is the monitor of the app's events that gives a surface
+// the keys let go of while Command is held, which NSApplication's
+// sendEvent: keeps from the key window, as it takes them for key
+// equivalents: the content would hold them on (Context.KeyDown). It is
+// made once, with the first surface.
+var commandKeyUps id
+
+func (b *Backend) watchCommandKeyUps() {
+	if commandKeyUps != 0 {
+		return
+	}
+	const mask = 1 << 11 // NSEventMaskKeyUp
+	blk := newBlock(func(_ objc.Block, ev id) id {
+		mods := eventMods(ev)
+		if mods&platform.ModSuper == 0 {
+			return ev
+		}
+		s := b.bySurface[send(send(ev, "window"), "firstResponder")]
+		if s == nil {
+			return ev
+		}
+		s.send(platform.SurfaceEvent{Kind: platform.KeyReleased, Key: eventKey(ev), PhysicalKey: physicalKey(ev), Code: eventKeyCode(ev), Mods: mods})
+		return 0
+	})
+	commandKeyUps = retain(send(class("NSEvent"), "addLocalMonitorForEventsMatchingMask:handler:", mask, uintptr(blk)))
+}
+
+// capturedKeys is the monitor of the app's events that gives a surface
+// capturing keys (CaptureKeys) the keys pressed in its window before
+// NSApplication's sendEvent: does, which would run the key equivalents of
+// the menus first, as Cmd+Q quitting while a shortcut recorder records
+// it. It is made once, as a surface first captures.
+var capturedKeys id
+
+// CaptureKeys gives the content every key pressed while the surface has
+// the keyboard, menus' key equivalents included.
+func (s *surface) CaptureKeys(on bool) {
+	s.capture = on
+	if !on || capturedKeys != 0 {
+		return
+	}
+	b := s.w.b
+	const mask = 1 << 10 // NSEventMaskKeyDown
+	blk := newBlock(func(_ objc.Block, ev id) id {
+		s := b.bySurface[send(send(ev, "window"), "firstResponder")]
+		if s == nil || !s.capture {
+			return ev
+		}
+		s.send(platform.SurfaceEvent{Kind: platform.KeyPressed, Key: eventKey(ev), PhysicalKey: physicalKey(ev), Code: eventKeyCode(ev), Mods: eventMods(ev), Repeat: sendBool(ev, "isARepeat")})
+		return 0
+	})
+	capturedKeys = retain(send(class("NSEvent"), "addLocalMonitorForEventsMatchingMask:handler:", mask, uintptr(blk)))
+}
+
+// newLink makes the surface's display link, paused, at the rate the
+// content asked for (SetFrameRate).
+func (s *surface) newLink() {
+	s.link = retain(send(s.view, "displayLinkWithTarget:selector:", uintptr(s.view), uintptr(sel("mygoTick:"))))
+	send(s.link, "setPaused:", 1)
+	send(s.link, "addToRunLoop:forMode:", uintptr(send(class("NSRunLoop"), "mainRunLoop")), kCFRunLoopCommonModes)
+	s.linkRunning = false
+	s.links++
+	if s.fps > 0 {
+		s.SetFrameRate(s.fps)
+	}
+}
+
+// relink makes the surface's display link anew, as the window shows
+// again, moved to another display or displays were plugged in or out:
+// AppKit can leave a view's link bound to a display it discarded, as one
+// unplugged, woken from sleep or reconnected with the same ID, and that
+// link stays silent for good, unpaused, so the frames asked for with it
+// would wait for its tick forever (#3393). A link made while the view had
+// no window, as a window's made anew once the app's last one closed, can
+// stay silent too. GPUI remakes its view's link whenever its window shows
+// again, as here, and Chromium its own as displays change. Frames that
+// followed each other go on with the new link.
+func (s *surface) relink() {
+	if s.link == 0 || s.w.closed {
+		return
+	}
+	running := s.linkRunning
+	send(s.link, "invalidate")
+	release(s.link)
+	withPool(s.newLink)
+	if running {
+		s.RequestFrame()
+	}
 }
 
 func (s *surface) destroy() {
+	s.setASCIIInput(false)
 	s.CancelDataDrag()
 	if s.link != 0 {
 		send(s.link, "invalidate")
@@ -165,10 +352,109 @@ func (s *surface) destroy() {
 		s.link = 0
 	}
 	s.destroyAccess()
+	for _, v := range s.glass {
+		send(v, "removeFromSuperview")
+		release(v)
+	}
+	s.glass = nil
 	send(s.view, "removeTrackingArea:", uintptr(s.tracking))
 	release(s.tracking)
 	delete(s.w.b.bySurface, s.view)
 	release(s.view)
+}
+
+var (
+	nativeGlassOnce sync.Once
+	nativeGlassOK   bool
+)
+
+// NativeGlassSupported reports whether the system has Liquid Glass.
+func (s *surface) NativeGlassSupported() bool {
+	nativeGlassOnce.Do(func() { nativeGlassOK = hasClass("NSGlassEffectView") })
+	return nativeGlassOK
+}
+
+// PlaceGlass shows the system's glass where the content shows it: under
+// the surface, above the web views, so that the content paints its
+// children and border over it.
+func (s *surface) PlaceGlass(places []platform.GlassPlacement) {
+	host := s.w
+	if host.closed {
+		return
+	}
+	height := msgRect(host.view, sel("bounds")).Size.Height
+	if s.glass == nil {
+		s.glass = map[uint64]id{}
+	}
+	shown := make([]id, 0, len(places))
+	withPool(func() {
+		for _, p := range places {
+			if p.Clip.W <= 0 || p.Clip.H <= 0 {
+				continue
+			}
+			v := s.glass[p.ID]
+			if v == 0 {
+				v = msgInitRect(send(class("NSGlassEffectView"), "alloc"), sel("initWithFrame:"), NSRect{})
+				// Kept at its distance from the top as the content view's
+				// height changes, which places it from the bottom: frames
+				// whose placements stay the same don't place it again.
+				send(v, "setAutoresizingMask:", nsViewMinYMargin)
+				s.glass[p.ID] = v
+			}
+			f := p.Frame
+			msgSetRect(v, sel("setFrame:"), NSRect{Origin: NSPoint{f.X, height - f.Y - f.H}, Size: NSSize{f.W, f.H}})
+			send(v, "setStyle:", uintptr(p.Style))
+			msgSetFloat(v, sel("setCornerRadius:"), p.CornerRadius)
+			if p.Tint == nil {
+				send(v, "setTintColor:", 0)
+			} else {
+				send(v, "setTintColor:", uintptr(nsColor(*p.Tint)))
+			}
+			send(v, "setHidden:", 0)
+			shown = append(shown, v)
+		}
+		for id, v := range s.glass {
+			if !slices.Contains(shown, v) {
+				send(v, "removeFromSuperview")
+				release(v)
+				delete(s.glass, id)
+			}
+		}
+		s.glassShown = append(s.glassShown[:0], shown...)
+		s.stackGlass(shown, false)
+	})
+}
+
+// stackGlass puts the glass views shown in the order the content painted
+// them, under the surface and above the web views, unless they are.
+func (s *surface) stackGlass(shown []id, force bool) {
+	if len(shown) == 0 {
+		return
+	}
+	if !force {
+		subviews := send(s.w.view, "subviews")
+		n := sendInt(subviews, "count")
+		at := 0
+		for i := range n {
+			v := send(subviews, "objectAtIndex:", uintptr(i))
+			if slices.Contains(shown, v) {
+				if at >= len(shown) || v != shown[at] {
+					at = -1
+					break
+				}
+				at++
+			}
+		}
+		if at == len(shown) {
+			return
+		}
+	}
+	for _, v := range shown {
+		retain(v)
+		send(v, "removeFromSuperview")
+		send(s.w.view, "addSubview:positioned:relativeTo:", uintptr(v), nsWindowBelow, uintptr(s.view))
+		release(v)
+	}
 }
 
 // Surface returns the surface of a window created with
@@ -186,7 +472,9 @@ func (s *surface) Native() platform.SurfaceNative {
 
 // ShowsMaterial reports whether the window has a material, whose effect
 // view, behind the surface, shows where its frames are transparent.
-func (s *surface) ShowsMaterial() bool { return s.w.effect != 0 }
+func (s *surface) ShowsMaterial() bool {
+	return s.w.effect != 0 || s.w.popover != 0 && s.w.popoverBackground == 0
+}
 
 func (s *surface) scale() float64 {
 	if f := msgFloat(s.w.win, sel("backingScaleFactor")); f > 0 {
@@ -204,16 +492,31 @@ func (s *surface) RequestFrame() {
 	if s.w.closed {
 		return
 	}
-	if s.link != 0 {
+	if pacing.Uncapped {
+		s.frameSoon()
+		return
+	}
+	// The link does not tick for a window hidden or minimized, only for
+	// one covered: its frames come from the timer below, as without a
+	// link, or the one the view builds as the window hides (WindowHidden)
+	// would wait until it shows again. Package ui holds the others
+	// (holdFrame), which draw nothing, but only once the window server
+	// told that the window left the screen (occlusionState), which takes
+	// a pass of the run loop: drawn at once each (drawSoon), the frames of
+	// a view that asks for one in each would keep the backend's queue from
+	// ever emptying, and the main thread in it.
+	if s.link != 0 && sendBool(s.w.win, "isVisible") {
 		switch {
 		case s.linkRunning:
 			s.due = true
-		case time.Since(s.lastFrame) > 2*s.refresh() && s.visible():
-			// After a pause, the frame draws at once, at the end of this
-			// pass of the run loop, as AppKit's views do. A window out of
-			// sight waits for the link, which ticks once it shows: AppKit
-			// draws the views of hidden windows too.
-			send(s.view, "setNeedsDisplay:", 1)
+		case time.Since(s.lastFrame) > 2*s.refresh() && (s.visible() || !s.drawn):
+			// After a pause, the frame draws at once, in this pass of the
+			// run loop (drawSoon). A window out of sight waits for the
+			// link, which ticks once it shows: AppKit draws the views of
+			// hidden windows too. The first frame draws at once all the
+			// same: the link does not tick for a window made hidden, which
+			// that frame makes ready to show (OnReadyToShow).
+			s.drawSoon()
 		default:
 			// Frames that follow each other draw at the display's
 			// refreshes; the link keeps running while they come, rather
@@ -230,7 +533,7 @@ func (s *surface) RequestFrame() {
 	// One refresh after the last frame, or at once after a pause.
 	delay := s.refresh() - time.Since(s.lastFrame)
 	if delay <= 0 {
-		send(s.view, "setNeedsDisplay:", 1)
+		s.drawSoon()
 		return
 	}
 	s.timing = true
@@ -240,15 +543,151 @@ func (s *surface) RequestFrame() {
 	})
 }
 
+// frameSoon draws a frame in the run loop's next pass, from a timer that
+// fires at once, for frames uncapped (MYGO_UNCAPPED): the next frame
+// starts as soon as the last was drawn, rather than at the display link's
+// next tick, and only while frames are asked for. The pass handles the
+// input that came meanwhile first. The backend's queue (drawSoon) would
+// draw it in this pass instead, and the next in it too, as the queue runs
+// until it is empty: input would wait for the frames to stop. The frame
+// is paced, so that the content leaves it to draw while the renderer
+// fetches the drawable of the next (FrameNow), rather than wait for it on
+// the main thread, which keeps each a frame of its own.
+func (s *surface) frameSoon() {
+	if s.timing {
+		return
+	}
+	s.timing = true
+	withPool(func() {
+		t := msgTimer(class("NSTimer"), sel("timerWithTimeInterval:target:selector:userInfo:repeats:"), 0, s.view, sel("mygoTimer:"), 0, false)
+		send(send(class("NSRunLoop"), "mainRunLoop"), "addTimer:forMode:", uintptr(t), kCFRunLoopCommonModes)
+	})
+}
+
+// FirstFrame tells that the content's first frame reached the surface
+// (platform.FirstFrameSurface).
+func (s *surface) FirstFrame() { s.drawn = true }
+
+var _ platform.FirstFrameSurface = (*surface)(nil)
+
+// drawSoon draws a frame in this pass of the run loop, from the backend's
+// queue, before Core Animation commits the pass's transaction, rather than
+// when AppKit displays the view: AppKit displays views in a run loop
+// observer, committing the transaction, and a frame drawn there runs the
+// app's code, as a button's Clicked, inside it. CFRunLoop runs no observer
+// again while it is in it, so a modal panel or sheet the code shows, and
+// waits for (Dialog.Open), runs a run loop of its own in which AppKit
+// displays nothing and Core Animation commits nothing: the panel never
+// shows, and runModal gives up, or the sheet never ends (#883). Only
+// frames AppKit asks for, as a resize's, which must draw with the
+// window's change, draw there (updateLayer).
+//
+// A frame drawn while one waits, as AppKit's display of the view draws
+// the first frame of a window ordered in, drew what that one would, which
+// then draws nothing; one asked for after it, as once the window shows
+// (SurfaceShown), still draws: the frame waiting draws it, rather than
+// none, which would stop what moves for good.
+func (s *surface) drawSoon() {
+	s.soonAfter = s.lastFrame
+	if s.soon {
+		return
+	}
+	s.soon = true
+	s.w.b.post(func() {
+		s.soon = false
+		// A frame drawn since the last ask, as a resize's, drew what
+		// this one would.
+		if s.w.b.surfaceOf(s.view) != s || s.lastFrame != s.soonAfter {
+			return
+		}
+		if s.link != 0 && s.resized && s.presentsWithTransaction() {
+			// A frame for a new size after one presented with the
+			// transaction, drawn in a pass of its own, does not show
+			// (updateLayer): the link's next tick draws it.
+			s.lastFrame = time.Now()
+			s.RequestFrame()
+			return
+		}
+		s.frameNow(false)
+	})
+}
+
+// SetFrameRate has the display link tick fps times a second, or at the
+// display's rate for 0: on a ProMotion display, the display then refreshes
+// as often, while nothing else on it asks for more. Without a display
+// link, the timer goes on at the display's rate, and package ui draws only
+// the frames due.
+func (s *surface) SetFrameRate(fps float64) {
+	s.fps = fps
+	if s.link == 0 {
+		return
+	}
+	r := caFrameRateRange{} // CAFrameRateRangeDefault: the display's
+	if fps > 0 {
+		f := float32(fps)
+		r = caFrameRateRange{Minimum: f, Maximum: f, Preferred: f}
+	}
+	msgSetRateRange(s.link, sel("setPreferredFrameRateRange:"), r)
+}
+
+// FrameNow draws a frame at once, for one the display link's tick left to
+// draw until the renderer had a drawable.
+func (s *surface) FrameNow() {
+	if !s.w.closed {
+		s.frameNow(false)
+	}
+}
+
+// frameNow draws a frame now, rather than when AppKit displays the view
+// (or as it does), which would cost a pass of its display cycle and a
+// commit of Core Animation's transaction for each frame: the renderer
+// presents frames that change nothing else as soon as drawn. The display
+// link's frames are paced by it.
+//
+// The content draws a paced frame it leaves to draw later once the
+// display can take it (FrameNow), and the link keeps running meanwhile
+// (deferred). Any frame it draws instead, paced or not, as a resize's,
+// draws what the one left would have, and the content draws that one no
+// more: deferred holds only while the last frame sent was left.
+func (s *surface) frameNow(paced bool) {
+	s.resized = false
+	s.framePass = caPass
+	armPass()
+	s.lastFrame = time.Now()
+	s.deferred = s.send(platform.SurfaceEvent{Kind: platform.SurfaceFrame, Paced: paced}) && paced
+}
+
+// presentsWithTransaction reports whether the GPU renderer's CAMetalLayer
+// presents with Core Animation's transaction (internal/gpu/metal), as it
+// does the frames that change it: the frame drawn last then takes a
+// drawable until the transaction commits.
+func (s *surface) presentsWithTransaction() bool {
+	l := s.metalLayer()
+	return l != 0 && sendBool(l, "presentsWithTransaction")
+}
+
+// metalLayer returns the GPU renderer's CAMetalLayer, or nil without one.
+func (s *surface) metalLayer() id {
+	sublayers := send(send(s.view, "layer"), "sublayers")
+	metalLayer := uintptr(class("CAMetalLayer"))
+	for i := range sendInt(sublayers, "count") {
+		if l := send(sublayers, "objectAtIndex:", uintptr(i)); sendBool(l, "isKindOfClass:", metalLayer) {
+			return l
+		}
+	}
+	return 0
+}
+
 // Occluded reports whether nothing of the window shows on screen: hidden,
 // minimized, on another space or covered by other windows, which still
 // get display link ticks.
 func (s *surface) Occluded() bool { return !s.visible() }
 
-// visible reports whether some of the window shows on screen.
+// visible reports whether some of the window shows on screen: none since
+// Hide ordered it out (orderedOut), before AppKit tells so.
 func (s *surface) visible() bool {
 	const occlusionStateVisible = 1 << 1
-	return sendInt(s.w.win, "occlusionState")&occlusionStateVisible != 0
+	return !s.w.orderedOut && sendInt(s.w.win, "occlusionState")&occlusionStateVisible != 0
 }
 
 // refresh returns the time between two refreshes of the window's display.
@@ -315,15 +754,39 @@ var cursorSelectors = map[platform.Cursor]string{
 	platform.CursorCopy:         "dragCopyCursor",
 	platform.CursorAlias:        "dragLinkCursor",
 	platform.CursorContextMenu:  "contextualMenuCursor",
+	platform.CursorNoDrop:       "operationNotAllowedCursor",
+	// AppKit's _moveCursor raises an exception on macOS 27, though NSCursor
+	// implements it: the open hand is the nearest of AppKit's.
+	platform.CursorAllScroll: "openHandCursor",
+	// AppKit's own, which it keeps private, as WebKit uses them.
+	platform.CursorProgress: spiBusyButClickableCursor,
+	platform.CursorWait:     spiWaitCursor,
+	platform.CursorHelp:     spiHelpCursor,
+	platform.CursorZoomIn:   spiZoomInCursor,
+	platform.CursorZoomOut:  spiZoomOutCursor,
+	platform.CursorCell:     spiCellCursor,
 }
 
-// cursorFallbacks are the cursors of older macOS for those it lacks.
+// cursorFallbacks are the cursors of older macOS for those it lacks, and
+// the nearest public ones for the private ones that may go away.
 var cursorFallbacks = map[platform.Cursor]string{
 	platform.CursorResizeColumn: "resizeLeftRightCursor",
 	platform.CursorResizeRow:    "resizeUpDownCursor",
+	platform.CursorWait:         spiBusyButClickableCursor,
+	platform.CursorCell:         "crosshairCursor",
 }
 
+// applyCursor sets the content's cursor, unless the pointer is over a
+// web view, whose page sets its own.
 func (s *surface) applyCursor() {
+	if len(s.placed) > 0 {
+		p := msgPoint(class("NSEvent"), sel("mouseLocation"))
+		inWindow := msgRectToRect(s.w.win, sel("convertRectFromScreen:"), NSRect{Origin: p})
+		local := msgPointFromView(s.view, sel("convertPoint:fromView:"), inWindow.Origin, 0)
+		if s.webViewAt(local.X, local.Y) != nil {
+			return
+		}
+	}
 	send(nsCursor(s.cursor), "set")
 }
 
@@ -332,9 +795,9 @@ func (s *surface) applyCursor() {
 func nsCursor(c platform.Cursor) id {
 	cls := class("NSCursor")
 	if c == platform.CursorResizeNWSE || c == platform.CursorResizeNESW {
-		corner, older := uintptr(1|2), "_windowResizeNorthWestSouthEastCursor" // top left
+		corner, older := uintptr(1|2), spiWindowResizeNorthWestSouthEastCursor // top left
 		if c == platform.CursorResizeNESW {
-			corner, older = 1|8, "_windowResizeNorthEastSouthWestCursor" // top right
+			corner, older = 1|8, spiWindowResizeNorthEastSouthWestCursor // top right
 		}
 		if respondsTo(cls, "frameResizeCursorFromPosition:inDirections:") {
 			if cur := send(cls, "frameResizeCursorFromPosition:inDirections:", corner, 1|2); cur != 0 { // inward and outward
@@ -354,13 +817,51 @@ func nsCursor(c platform.Cursor) id {
 	if !ok {
 		name = "arrowCursor"
 	}
-	if !respondsTo(cls, name) {
-		if name, ok = cursorFallbacks[c]; !ok {
+	if !hasCursor(cls, name) {
+		if name, ok = cursorFallbacks[c]; !ok || !hasCursor(cls, name) {
 			name = "arrowCursor"
 		}
 	}
 	return send(cls, name)
 }
+
+// hasCursor reports whether NSCursor has the class method name. AppKit's
+// private cursors (named with a leading underscore) must be among the
+// methods NSCursor itself implements, which macOS 27 lacks _waitCursor
+// and _cellCursor of: sending a selector it lacks raises an exception
+// that ends the app.
+func hasCursor(cls id, name string) bool {
+	if !strings.HasPrefix(name, "_") {
+		return respondsTo(cls, name)
+	}
+	ownCursorsOnce.Do(func() {
+		var copyMethods func(cls uintptr, n *uint32) unsafe.Pointer
+		var methodName func(m uintptr) objc.SEL
+		var getClass func(obj id) uintptr
+		var free func(p unsafe.Pointer)
+		purego.RegisterLibFunc(&copyMethods, libObjC, "class_copyMethodList")
+		purego.RegisterLibFunc(&methodName, libObjC, "method_getName")
+		purego.RegisterLibFunc(&getClass, libObjC, "object_getClass")
+		purego.RegisterLibFunc(&free, purego.RTLD_DEFAULT, "free")
+		var n uint32
+		list := copyMethods(getClass(cls), &n)
+		if list == nil {
+			return
+		}
+		ownCursors = map[objc.SEL]bool{}
+		for _, m := range unsafe.Slice((*uintptr)(list), n) {
+			ownCursors[methodName(m)] = true
+		}
+		free(list)
+	})
+	return ownCursors[sel(name)]
+}
+
+// ownCursors are the class methods NSCursor implements itself (hasCursor).
+var (
+	ownCursorsOnce sync.Once
+	ownCursors     map[objc.SEL]bool
+)
 
 var hiddenCursor id
 
@@ -393,18 +894,53 @@ func (s *surface) SetCursor(c platform.Cursor) {
 }
 
 func (s *surface) SetTextInput(t platform.TextInputState) {
+	if t.Active {
+		s.blurred = platform.TextInputState{}
+	}
 	if s.input.Client != t.Client && s.input.Active {
-		s.marked = ""
-		send(send(s.view, "inputContext"), "discardMarkedText")
+		s.discardComposition()
+	}
+	if s.input.Active && t.Active && t.NoInputMethod && !s.input.NoInputMethod {
+		// Input methods turned off give up what they composed.
+		s.discardComposition()
 	}
 	if s.input.Active && !t.Active && s.marked != "" {
-		s.marked = ""
-		send(send(s.view, "inputContext"), "discardMarkedText")
+		s.discardComposition()
 	}
 	moved := t.Active != s.input.Active || t.Caret != s.input.Caret
 	s.input = t
+	s.setASCIIInput(asciiInput(t))
 	if t.Active && moved {
 		send(send(s.view, "inputContext"), "invalidateCharacterCoordinates")
+	}
+}
+
+// asciiInput says whether the input starts in a roman input source.
+func asciiInput(t platform.TextInputState) bool {
+	return t.Active && !t.NoInputMethod && t.Traits.Keyboard.ASCII()
+}
+
+func (s *surface) setASCIIInput(ascii bool) {
+	if ascii == s.asciiInput || ascii && !sendBool(s.w.win, "isKeyWindow") {
+		return
+	}
+	s.asciiInput = ascii
+	if ascii {
+		s.asciiSource = tisCopyCurrentKeyboardInputSource()
+	}
+	withPool(func() {
+		var locales id
+		if ascii {
+			roman := appKitString("NSAllRomanInputSourcesLocaleIdentifier")
+			locales = send(class("NSArray"), "arrayWithObject:", uintptr(roman))
+		}
+		send(send(s.view, "inputContext"), "setAllowedInputSourceLocales:", uintptr(locales))
+	})
+	// Allowing every source again leaves the roman one selected.
+	if !ascii && s.asciiSource != 0 {
+		tisSelectInputSource(s.asciiSource)
+		cfRelease(s.asciiSource)
+		s.asciiSource = 0
 	}
 }
 
@@ -417,11 +953,20 @@ func (w *window) surfaceKeyChanged(key bool) {
 	if s == nil || send(w.win, "firstResponder") != s.view {
 		return
 	}
-	kind := platform.SurfaceBlur
 	if key {
-		kind = platform.SurfaceFocus
+		s.blurred = platform.TextInputState{}
+		s.send(platform.SurfaceEvent{Kind: platform.SurfaceFocus})
+		// A field that took the focus before the window had the
+		// keyboard switches now: the content need not tell it again.
+		s.setASCIIInput(asciiInput(s.input))
+		return
 	}
-	s.send(platform.SurfaceEvent{Kind: kind})
+	prev := s.input
+	s.setASCIIInput(false)
+	s.send(platform.SurfaceEvent{Kind: platform.SurfaceBlur})
+	if prev.Active && !s.input.Active {
+		s.blurred = prev
+	}
 }
 
 func (s *surface) send(ev platform.SurfaceEvent) bool {
@@ -429,6 +974,34 @@ func (s *surface) send(ev platform.SurfaceEvent) bool {
 		return false
 	}
 	return s.w.h.SurfaceEvent(ev)
+}
+
+func scrollWheel(s *surface, ev id) {
+	x, y := s.location(ev)
+	dx, dy := msgFloat(ev, sel("scrollingDeltaX")), msgFloat(ev, sel("scrollingDeltaY"))
+	precise := sendBool(ev, "hasPreciseScrollingDeltas")
+	momentum := sendInt(ev, "momentumPhase") != 0
+	if !precise {
+		// A mouse wheel scrolls by lines: 40 DIPs, as in browsers.
+		dx, dy = dx*40, dy*40
+	}
+	phase := 0
+	if precise && !momentum {
+		phase = sendInt(ev, "phase")
+	}
+	swipe := s.swipe.swiping(phase)
+	mods := eventMods(ev)
+	taken := s.send(platform.SurfaceEvent{Kind: platform.PointerScroll, X: x, Y: y, DX: -dx, DY: -dy, Precise: precise, Momentum: momentum, Swipe: swipe,
+		Phase: s.gesture.phase(phase), Mods: mods})
+	if !swipe {
+		return
+	}
+	// A two-finger swipe nothing scrolled sideways goes back or forward,
+	// as the side buttons do.
+	if back, ok := s.swipe.scroll(phase, dx, dy, taken); ok {
+		s.sideButton(platform.PointerDown, back, mods)
+		s.sideButton(platform.PointerUp, back, mods)
+	}
 }
 
 func eventMods(ev id) platform.Modifiers {
@@ -471,9 +1044,84 @@ func (s *surface) sideButton(kind platform.SurfaceEventKind, back bool, mods pla
 	}
 }
 
+// swipeBack reports whether a swipe of deltaX goes back, as Safari and
+// WebKit read swipeWithEvent:'s deltaX: positive, a swipe to the left,
+// goes back, negative forward; ok is false for a vertical swipe.
+func swipeBack(deltaX float64) (back, ok bool) {
+	switch {
+	case deltaX > 0:
+		return true, true
+	case deltaX < 0:
+		return false, true
+	}
+	return false, false
+}
+
 func (s *surface) mouse(kind platform.SurfaceEventKind, ev id, button int) {
 	x, y := s.location(ev)
-	s.send(platform.SurfaceEvent{Kind: kind, X: x, Y: y, Button: button, Clicks: sendInt(ev, "clickCount"), Mods: eventMods(ev)})
+	pointer, pressure := mouseDevice(ev)
+	var tiltX, tiltY, twist int
+	if pointer == platform.PointerPen && int16(sendInt(ev, "subtype")) == 1 {
+		tiltX, tiltY, twist = tabletAngles(ev)
+	}
+	s.send(platform.SurfaceEvent{Kind: kind, X: x, Y: y, Button: button, Clicks: sendInt(ev, "clickCount"), Mods: eventMods(ev),
+		Pointer: pointer, Pressure: pressure, Time: msgFloat(ev, sel("timestamp")) * 1000, TiltX: tiltX, TiltY: tiltY, Twist: twist})
+}
+
+// tabletAngles returns the pen's angles of an event with a tablet's
+// point, as Pointer Events have them.
+func tabletAngles(ev id) (tiltX, tiltY, twist int) {
+	tiltX, tiltY = tabletTilt(msgPoint(ev, sel("tilt")))
+	return tiltX, tiltY, normalizeTwist(float64(msgFloat32(ev, sel("rotation"))))
+}
+
+// tabletTilt returns the degrees of AppKit's tilt, from -1 to 1 on each
+// axis. Its y grows upward, away from the user, whatever the view's
+// coordinates; Pointer Events' tiltY grows toward the user.
+func tabletTilt(tilt NSPoint) (x, y int) {
+	degrees := func(v float64) int { return max(-90, min(90, int(math.Round(v*90)))) }
+	return degrees(tilt.X), degrees(-tilt.Y)
+}
+
+// normalizeTwist returns an angle in degrees as one from 0 to 359.
+func normalizeTwist(degrees float64) int {
+	twist := int(math.Round(degrees)) % 360
+	if twist < 0 {
+		twist += 360
+	}
+	return twist
+}
+
+// mouseDevice returns the device of a mouse event, by its subtype, and its
+// pressure: a tablet's pen (NSEventSubtypeTabletPoint, or
+// TabletProximity as it comes near), whose pressure AppKit tells.
+// A mouse's pressure, 1 while a button is down, and a Force Touch
+// trackpad's, are left out: the content gives
+// devices without pressure Pointer Events' 0.5.
+func mouseDevice(ev id) (platform.PointerKind, float64) {
+	switch int16(sendInt(ev, "subtype")) {
+	case 1: // NSEventSubtypeTabletPoint
+		return platform.PointerPen, float64(msgFloat32(ev, sel("pressure")))
+	case 2: // NSEventSubtypeTabletProximity
+		return platform.PointerPen, 0
+	}
+	// NSEventSubtypeTouch also marks indirect trackpad mouse events. They
+	// must retain mouse semantics: touch input waits for a long press and
+	// turns ordinary dragging into scrolling instead of text selection.
+	return platform.PointerMouse, 0
+}
+
+// tabletPoint sends a tablet's pen pressing harder or softer between its
+// moves, which AppKit sends as tablet events of their own (tabletPoint:),
+// as a move where the pointer is.
+func (s *surface) tabletPoint(ev id) {
+	p := msgPoint(class("NSEvent"), sel("mouseLocation"))
+	inWindow := msgRectToRect(s.w.win, sel("convertRectFromScreen:"), NSRect{Origin: p})
+	local := msgPointFromView(s.view, sel("convertPoint:fromView:"), inWindow.Origin, 0)
+	pressure := float64(msgFloat32(ev, sel("pressure")))
+	tiltX, tiltY, twist := tabletAngles(ev)
+	s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: local.X, Y: local.Y, Mods: eventMods(ev), Pointer: platform.PointerPen,
+		Pressure: pressure, Time: msgFloat(ev, sel("timestamp")) * 1000, TiltX: tiltX, TiltY: tiltY, Twist: twist})
 }
 
 // macKeys maps virtual key codes that do not type a character.
@@ -500,13 +1148,136 @@ func eventKey(ev id) platform.Key {
 	return platform.KeyUnknown
 }
 
-// stringOf returns the text of an NSString or NSAttributedString.
+// ansiKeys maps virtual key codes (Carbon's kVK_ANSI_*) to the key at that
+// position of an ANSI US keyboard.
+var ansiKeys = map[uint16]platform.Key{
+	0x00: platform.KeyA, 0x01: platform.KeyS, 0x02: platform.KeyD, 0x03: platform.KeyF,
+	0x04: platform.KeyH, 0x05: platform.KeyG, 0x06: platform.KeyZ, 0x07: platform.KeyX,
+	0x08: platform.KeyC, 0x09: platform.KeyV, 0x0B: platform.KeyB, 0x0C: platform.KeyQ,
+	0x0D: platform.KeyW, 0x0E: platform.KeyE, 0x0F: platform.KeyR, 0x10: platform.KeyY,
+	0x11: platform.KeyT, 0x1F: platform.KeyO, 0x20: platform.KeyU, 0x22: platform.KeyI,
+	0x23: platform.KeyP, 0x25: platform.KeyL, 0x26: platform.KeyJ, 0x28: platform.KeyK,
+	0x2D: platform.KeyN, 0x2E: platform.KeyM,
+	0x12: platform.Key1, 0x13: platform.Key2, 0x14: platform.Key3, 0x15: platform.Key4,
+	0x16: platform.Key6, 0x17: platform.Key5, 0x19: platform.Key9, 0x1A: platform.Key7,
+	0x1C: platform.Key8, 0x1D: platform.Key0,
+	0x18: platform.KeyEqual, 0x1B: platform.KeyMinus, 0x1E: platform.KeyBracketRight,
+	0x21: platform.KeyBracketLeft, 0x27: platform.KeyQuote, 0x29: platform.KeySemicolon,
+	0x2A: platform.KeyBackslash, 0x2B: platform.KeyComma, 0x2C: platform.KeySlash,
+	0x2F: platform.KeyPeriod, 0x32: platform.KeyBackquote,
+}
+
+// keyAtCode returns the key a virtual key code stands for by position:
+// the non-text keys of macKeys, then the ANSI US letter, digit and
+// punctuation keys.
+func keyAtCode(code uint16) platform.Key {
+	if k, ok := macKeys[code]; ok {
+		return k
+	}
+	return ansiKeys[code]
+}
+
+const (
+	macISOSectionCode = 0x0A
+	macANSIGraveCode  = 0x32
+	macISOLayoutType  = 0x49534F20 // Carbon's kKeyboardISO ('ISO ')
+)
+
+func keyAtCodeForLayout(code uint16, layoutType uint32) platform.Key {
+	if layoutType == macISOLayoutType {
+		// On ISO keyboards the key left of 1 is kVK_ISO_Section, while
+		// kVK_ANSI_Grave is the extra key beside the left Shift.
+		switch code {
+		case macISOSectionCode:
+			return platform.KeyBackquote
+		case macANSIGraveCode:
+			return platform.KeyUnknown // No key for ISO's extra key in platform.Key.
+		}
+	}
+	return keyAtCode(code)
+}
+
+// physicalKey returns the ANSI US key at the event's physical position,
+// independent of the current input source. Only the grave key differs on ISO.
+func physicalKey(ev id) platform.Key {
+	code := uint16(send(ev, "keyCode"))
+	if code != macISOSectionCode && code != macANSIGraveCode {
+		return keyAtCode(code)
+	}
+	return keyAtCodeForLayout(code, eventLayoutType(ev))
+}
+
+// eventLayoutType returns the layout type of the keyboard of a key event.
+func eventLayoutType(ev id) uint32 {
+	var keyboardType int16
+	if cgEvent := send(ev, "CGEvent"); cgEvent != 0 {
+		keyboardType = int16(cgEventGetIntegerValueField(uintptr(cgEvent), 10)) // kCGKeyboardEventKeyboardType
+	}
+	if keyboardType == 0 { // Synthetic NSEvents can lack a keyboard type.
+		keyboardType = int16(lmGetKbdType())
+	}
+	return kbGetLayoutType(keyboardType)
+}
+
+// keyCodeForLayout returns the key by position of a virtual key code: an ISO
+// keyboard swaps the codes of the key left of 1 and the extra key beside the
+// left Shift, as keyAtCodeForLayout tells.
+func keyCodeForLayout(code uint16, layoutType uint32) platform.KeyCode {
+	if layoutType == macISOLayoutType {
+		switch code {
+		case macISOSectionCode:
+			return platform.CodeBackquote
+		case macANSIGraveCode:
+			return platform.CodeIntlBackslash
+		}
+	}
+	return platform.KeyCodeForMac(code)
+}
+
+// eventKeyCode returns the key by position of a key event.
+func eventKeyCode(ev id) platform.KeyCode {
+	code := uint16(send(ev, "keyCode"))
+	if code != macISOSectionCode && code != macANSIGraveCode {
+		return platform.KeyCodeForMac(code)
+	}
+	return keyCodeForLayout(code, eventLayoutType(ev))
+}
+
+// flagsChanged sends the key of a flagsChanged: event, which tells of a
+// modifier or Caps Lock going down or up, by position.
+func (s *surface) flagsChanged(ev id) {
+	code, down := platform.MacFlagsChanged(uint16(send(ev, "keyCode")), uint(send(ev, "modifierFlags")))
+	if code == platform.CodeUnknown {
+		return
+	}
+	mods := eventMods(ev)
+	if code == platform.CodeCapsLock {
+		// Told of once for each change of the lock, not as the key moves.
+		s.send(platform.SurfaceEvent{Kind: platform.RawKeyPressed, Code: code, Mods: mods})
+		s.send(platform.SurfaceEvent{Kind: platform.RawKeyReleased, Code: code, Mods: mods})
+		return
+	}
+	kind := platform.RawKeyReleased
+	if down {
+		kind = platform.RawKeyPressed
+	}
+	s.send(platform.SurfaceEvent{Kind: kind, Code: code, Mods: mods})
+}
+
+// stringOf returns the text of an NSString or NSAttributedString. Other
+// objects with a stringValue (an NSNumber set as an AXValue) give that text,
+// and anything else gives "".
 func stringOf(obj id) string {
 	if obj == 0 {
 		return ""
 	}
 	if respondsTo(obj, "string") {
 		obj = send(obj, "string")
+	} else if !respondsTo(obj, "UTF8String") && respondsTo(obj, "stringValue") {
+		obj = send(obj, "stringValue")
+	}
+	if !respondsTo(obj, "UTF8String") {
+		return ""
 	}
 	return goString(obj)
 }
@@ -549,37 +1320,70 @@ func registerSurfaceClass() {
 				}
 				btn = min(n, 2)
 			case button == 0 && kind == platform.PointerDown:
-				// A Control-click is a secondary click, until its release.
-				s.ctrlClick = eventMods(ev)&platform.ModCtrl != 0
+				// A Control-click is a secondary click, until its release, as
+				// is a press that keeps the secondary button's number: data loss
+				// prevention agents tap the secondary button's events and post
+				// them again as the primary button's.
+				s.secondaryClick = eventMods(ev)&platform.ModCtrl != 0 || sendInt(ev, "buttonNumber") == 1
 			}
-			if button == 0 && s.ctrlClick {
+			if button == 0 && s.secondaryClick {
 				btn = 1
 			}
 			if kind == platform.PointerDown {
 				if btn == 0 {
-					release(s.w.lastMouseDown)
-					s.w.lastMouseDown = retain(ev)
+					// Native UI's drag regions drag the window
+					// (StartDrag), and its data drags start with the
+					// press.
+					s.w.pressedLeft(ev)
 				}
 				send(s.w.win, "makeFirstResponder:", uintptr(self))
 			}
 			s.mouse(kind, ev, btn)
 			if kind == platform.PointerUp && button == 0 {
-				s.ctrlClick = false
+				s.secondaryClick = false
 			}
 		}
 	}
 	command := func(name string) objc.MethodDef {
 		return method(name+":", func(self id, _ objc.SEL, sender id) {
 			if s := b().surfaceOf(self); s != nil {
-				s.send(platform.SurfaceEvent{Kind: platform.SurfaceCommand, Text: name})
+				// The Edit menu's key, as Command+V, repeats while held:
+				// shortcuts that take the command tell (ShortcutRepeated).
+				ev := send(s.w.b.app, "currentEvent")
+				repeat := ev != 0 && sendInt(ev, "type") == 10 && sendBool(ev, "isARepeat") // NSEventTypeKeyDown
+				s.send(platform.SurfaceEvent{Kind: platform.SurfaceCommand, Text: name, Repeat: repeat})
 			}
 		})
 	}
-	dragged := func(self id, _ objc.SEL, info id) uint {
+	// A drag over a web view is its page's. AppKit sends a drag to the view
+	// under the pointer, which is the surface: the web views are under it
+	// (webview.go), and only its hitTest: lets the pointer through, which
+	// AppKit asks the mouse's events, not a drag's. The surface hands the
+	// drag to the web view, whose page gets the events WebKit makes of it,
+	// as in a window of its own.
+	dragged := func(self id, cmd objc.SEL, info id) uint {
 		s := b().surfaceOf(self)
 		if s == nil {
 			return 0
 		}
+		if wv := s.webViewAtDrag(info); wv != nil {
+			// The page the pointer came in over from hears that it left,
+			// as a page of a window does when the pointer goes to another.
+			s.pageDragTo(wv, info, cmd == sel("draggingEntered:"))
+			// draggingEntered: and draggingUpdated: both answer an
+			// NSDragOperation, so the selector goes on as it stands.
+			if op := uint(objc.Send[uintptr](wv.web, cmd, uintptr(info))); op != 0 {
+				return op
+			}
+			// WebKit answers none while its page takes the drag (it asks
+			// the page's handlers during the drop, not here): the surface
+			// takes the drag on the page's behalf, or AppKit would send no
+			// drop to it.
+			return uint(send(info, "draggingSourceOperationMask"))
+		}
+		// The drag is over the content: a page it left hears of that, and
+		// the content takes the drag.
+		s.pageDragTo(nil, info, false)
 		return s.nativeDataOperation(info)
 	}
 	methods := []objc.MethodDef{
@@ -588,22 +1392,76 @@ func registerSurfaceClass() {
 		method("draggingUpdated:", dragged),
 		method("draggingExited:", func(self id, _ objc.SEL, info id) {
 			if s := b().surfaceOf(self); s != nil {
-				s.nativeDataEvent(info, platform.DataDragLeave)
+				s.dragExited(info)
 			}
 		}),
-		method("prepareForDragOperation:", func(self id, _ objc.SEL, info id) bool { return true }),
+		// The surface takes any drop itself (nativeDataEvent reads the
+		// pasteboard); a page's awaits the drop, on the web view.
+		method("prepareForDragOperation:", func(self id, _ objc.SEL, info id) bool {
+			s := b().surfaceOf(self)
+			if s == nil {
+				return true
+			}
+			if wv := s.webViewAtDrag(info); wv != nil {
+				// WebKit answers no here even where its page takes the
+				// drop, as a web view of a window answers no too: the page
+				// hears of the drag and takes the drop itself.
+				s.pageDragTo(wv, info, false)
+				objc.Send[bool](wv.web, objc.RegisterName("prepareForDragOperation:"), uintptr(info))
+				return true
+			}
+			return true
+		}),
 		method("performDragOperation:", func(self id, _ objc.SEL, info id) bool {
 			s := b().surfaceOf(self)
 			if s == nil {
 				return false
 			}
+			if wv := s.pageDrag; wv != nil {
+				// The page concludes its own drag once this returns
+				// (concludeDragOperation:), so its web view is kept until
+				// then; a drop the page refused is the surface's to forget.
+				s.pageDropped = s.pageDrop(wv, info)
+				if !s.pageDropped {
+					s.pageDrag, s.pageDropped = nil, false
+				}
+				return s.pageDropped
+			}
 			return s.nativeDataEvent(info, platform.DataDrop)
 		}),
+		method("concludeDragOperation:", func(self id, _ objc.SEL, info id) {
+			if s := b().surfaceOf(self); s != nil {
+				if wv := s.pageDragEnd(); wv != nil {
+					objc.Send[struct{}](wv.web, objc.RegisterName("concludeDragOperation:"), uintptr(info))
+				}
+			}
+		}),
 	}
-	classDef("MyGoSurfaceView", "NSView", []string{"NSTextInputClient"}, append(append(methods, accessViewMethods()...), []objc.MethodDef{
+	if spiWantsKeyDownForEvent != "" {
+		// Every key goes to keyDown:, Control-Tab and Control-Shift-Tab
+		// too, which the window otherwise keeps for its key-view loop
+		// (#3341): the content moves the focus itself, and apps switch
+		// tabs with them. Chromium's and WebKit's views answer YES too.
+		methods = append(methods, method(spiWantsKeyDownForEvent, func(self id, _ objc.SEL, ev id) bool { return true }))
+	}
+	classDef("MyGoSurfaceView", "NSView", []string{"NSTextInputClient", "NSTextContent"}, append(append(methods, accessViewMethods()...), []objc.MethodDef{
 		method("isFlipped", func(self id, _ objc.SEL) bool { return true }),
+		// The pointer goes through to the web views under the surface
+		// where the content shows them (webview.go).
+		method("hitTest:", func(self id, cmd objc.SEL, p NSPoint) id {
+			if s := b().surfaceOf(self); s != nil && len(s.placed) > 0 {
+				local := msgPointFromView(self, sel("convertPoint:fromView:"), p, send(self, "superview"))
+				if s.webViewAt(local.X, local.Y) != nil {
+					return 0
+				}
+			}
+			return sendSuperPoint(self, "MyGoSurfaceView", cmd, p)
+		}),
 		method("acceptsFirstResponder", func(self id, _ objc.SEL) bool { return true }),
-		method("acceptsFirstMouse:", func(self id, _ objc.SEL, ev id) bool { return true }),
+		method("acceptsFirstMouse:", func(self id, _ objc.SEL, ev id) bool {
+			s := b().surfaceOf(self)
+			return s == nil || !s.w.opts.ConsumeActivationClick
+		}),
 		method("mouseDownCanMoveWindow", func(self id, _ objc.SEL) bool { return false }),
 		method("wantsUpdateLayer", func(self id, _ objc.SEL) bool { return true }),
 		method("updateLayer", func(self id, _ objc.SEL) {
@@ -611,28 +1469,43 @@ func registerSurfaceClass() {
 			if s == nil {
 				return
 			}
-			if s.framePass == caPass && send(self, "inLiveResize") == 0 {
-				// AppKit displays the view again before Core Animation
-				// commits the frame drawn in this pass, as while the
-				// trackpad scrolls: the frame would wait a second for a
-				// drawable, the layer's two being taken until the commit.
-				// The next refresh draws it: as one just drew, not at once.
-				// A window that resizes, as zooming animates it, displays
-				// the view for each of its sizes within one pass of the
-				// run loop, committing each: those frames draw at once, or
-				// the layer would stretch the last one to the new sizes.
+			// AppKit displays the view again before Core Animation commits
+			// the frame drawn in this pass, as while the trackpad scrolls.
+			// The next refresh draws it: as one just drew, not at once.
+			//
+			// A frame for a new size, after one presented with the
+			// transaction, waits for the next refresh too, in whatever
+			// pass. In this pass, it would wait a second for a drawable,
+			// the layer's two being taken until the commit. In a later
+			// one, as AppKit displays the view once the window server
+			// resized the window, it is presented with the transaction
+			// too, and does not show, even tens of milliseconds after the
+			// last: the window keeps that one, stretched to its new size,
+			// and later frames, the same as the lost one, draw nothing
+			// (#1044). A window resized from its view hits it, as
+			// the frame that resizes it presents its old size with the
+			// transaction, and so does one resized right after a frame
+			// that changed the layer, as the first after an idle while.
+			// Drawn from the display link's tick, it shows.
+			//
+			// A frame for a new size after one presented at once, as
+			// those of the display link's ticks are, draws at once, or the
+			// layer would stretch the last one meanwhile. A window in a
+			// live resize, as zooming animates it, displays the view for
+			// each of its sizes within one pass of the run loop,
+			// committing each: those frames draw at once too.
+			if send(self, "inLiveResize") == 0 && (s.resized && s.presentsWithTransaction() || !s.resized && s.framePass == caPass) {
 				s.lastFrame = time.Now()
 				s.RequestFrame()
 				return
 			}
-			s.framePass = caPass
-			s.lastFrame = time.Now()
-			s.send(platform.SurfaceEvent{Kind: platform.SurfaceFrame})
+			s.frameNow(false)
 		}),
 		method("mygoTick:", func(self id, _ objc.SEL, link id) {
 			s := b().surfaceOf(self)
-			if s == nil || !s.due {
-				// No frame was asked for since the last refresh.
+			if s == nil || !s.due && !s.deferred {
+				// No frame was asked for since the last refresh, nor
+				// does the content wait to draw the last one.
 				send(link, "setPaused:", 1)
 				if s != nil {
 					s.linkRunning = false
@@ -640,24 +1513,35 @@ func registerSurfaceClass() {
 				return
 			}
 			s.due = false
-			send(self, "setNeedsDisplay:", 1)
+			if sendBool(send(self, "layer"), "needsDisplay") {
+				// AppKit displays the view in this pass, as after a
+				// resize (the view's needsDisplay tells nothing): the
+				// frame shows with the window's changes then.
+				return
+			}
+			s.frameNow(true)
 		}),
 		method("mygoTimer:", func(self id, _ objc.SEL, timer id) {
 			// A closed window's view lives until its timer fires.
 			if s := b().surfaceOf(self); s != nil {
 				s.timing = false
-				send(self, "setNeedsDisplay:", 1)
+				// Uncapped, the content may leave the frame to draw
+				// once the renderer can (frameSoon).
+				s.frameNow(pacing.Uncapped)
 			}
 		}),
 		method("setFrameSize:", func(self id, cmd objc.SEL, size NSSize) {
+			previous := msgRect(self, sel("bounds")).Size
 			sendSuperSize(self, "MyGoSurfaceView", cmd, size)
-			if s := b().surfaceOf(self); s != nil {
+			if s := b().surfaceOf(self); s != nil && previous != size {
+				s.resized = true
 				s.send(platform.SurfaceEvent{Kind: platform.SurfaceResize})
 				send(self, "setNeedsDisplay:", 1)
 			}
 		}),
 		method("viewDidChangeBackingProperties", func(self id, _ objc.SEL) {
 			if s := b().surfaceOf(self); s != nil {
+				s.resized = true
 				s.send(platform.SurfaceEvent{Kind: platform.SurfaceResize})
 				send(self, "setNeedsDisplay:", 1)
 			}
@@ -670,6 +1554,8 @@ func registerSurfaceClass() {
 		}),
 		method("resignFirstResponder", func(self id, _ objc.SEL) bool {
 			if s := b().surfaceOf(self); s != nil {
+				s.blurred = platform.TextInputState{}
+				s.setASCIIInput(false)
 				s.send(platform.SurfaceEvent{Kind: platform.SurfaceBlur})
 			}
 			return true
@@ -684,6 +1570,11 @@ func registerSurfaceClass() {
 		method("otherMouseUp:", mouse(platform.PointerUp, 2)),
 		method("otherMouseDragged:", mouse(platform.PointerMove, 2)),
 		method("mouseMoved:", mouse(platform.PointerMove, 0)),
+		method("tabletPoint:", func(self id, _ objc.SEL, ev id) {
+			if s := b().surfaceOf(self); s != nil {
+				s.tabletPoint(ev)
+			}
+		}),
 		method("mouseEntered:", func(self id, _ objc.SEL, ev id) {
 			if s := b().surfaceOf(self); s != nil {
 				s.inside = true
@@ -706,14 +1597,33 @@ func registerSurfaceClass() {
 			if s == nil {
 				return
 			}
-			x, y := s.location(ev)
-			dx, dy := msgFloat(ev, sel("scrollingDeltaX")), msgFloat(ev, sel("scrollingDeltaY"))
-			precise := sendBool(ev, "hasPreciseScrollingDeltas")
-			if !precise {
-				// A mouse wheel scrolls by lines: 40 DIPs, as in browsers.
-				dx, dy = dx*40, dy*40
+			scrollWheel(s, ev)
+
+		}),
+		method("magnifyWithEvent:", func(self id, _ objc.SEL, ev id) {
+			s := b().surfaceOf(self)
+			if s == nil {
+				return
 			}
-			s.send(platform.SurfaceEvent{Kind: platform.PointerScroll, X: x, Y: y, DX: -dx, DY: -dy, Precise: precise, Mods: eventMods(ev)})
+			// magnification is how much the pinch grew the content since
+			// its last event, as a fraction of its size then.
+			x, y := s.location(ev)
+			s.send(platform.SurfaceEvent{Kind: platform.PointerZoom, X: x, Y: y, Scale: 1 + msgFloat(ev, sel("magnification")), Mods: eventMods(ev)})
+		}),
+		method("swipeWithEvent:", func(self id, _ objc.SEL, ev id) {
+			s := b().surfaceOf(self)
+			if s == nil {
+				return
+			}
+			// A swipe goes back and forward, as the side buttons do: the
+			// buttons of mice whose makers' software sends swipes for
+			// them, as Logi Options+ does, and touchpads set to swipe
+			// between pages.
+			if back, ok := swipeBack(msgFloat(ev, sel("deltaX"))); ok {
+				mods := eventMods(ev)
+				s.sideButton(platform.PointerDown, back, mods)
+				s.sideButton(platform.PointerUp, back, mods)
+			}
 		}),
 		method("keyDown:", func(self id, _ objc.SEL, ev id) {
 			s := b().surfaceOf(self)
@@ -721,39 +1631,86 @@ func registerSurfaceClass() {
 				return
 			}
 			mods := eventMods(ev)
-			ime := s.input.Active && mods&(platform.ModSuper|platform.ModCtrl) == 0
+			text := s.input.Active && mods&(platform.ModSuper|platform.ModCtrl) == 0
+			ime := text && !s.input.NoInputMethod
 			// A key typed while the input method composes is the input
-			// method's alone, as Enter choosing a candidate or Escape
-			// giving the composition up, as GTK's and IMM32's filtering
-			// keeps them on Linux and Windows.
-			if !ime || !s.hasMarkedText() {
-				s.send(platform.SurfaceEvent{Kind: platform.KeyPressed, Key: eventKey(ev), Mods: mods, Repeat: sendBool(ev, "isARepeat")})
+			// method's, as Enter choosing a candidate or Escape giving the
+			// composition up, as GTK's and IMM32's filtering keeps them on
+			// Linux and Windows, unless the input method passes it on
+			// (doCommandBySelector:). So is Backspace while an input
+			// method is on: the Korean one composes without marked text,
+			// replacing the syllable before the caret, and takes a jamo
+			// back with Backspace the same way (한 → 하).
+			handled := false
+			key := platform.SurfaceEvent{Kind: platform.KeyPressed, Key: eventKey(ev), PhysicalKey: physicalKey(ev), Code: eventKeyCode(ev), Mods: mods, Repeat: sendBool(ev, "isARepeat"), Handled: &handled}
+			withheld := ime && (s.hasMarkedText() || key.Key == platform.KeyBackspace)
+			if !withheld {
+				s.send(key)
+			}
+			// A key a handler acted on, as an editor's shortcut, types
+			// nothing as well, as AppKit's views leave interpretKeyEvents:
+			// the keys they handle: else Option+Shift+F both runs its
+			// shortcut and types Ï. A text input keeping a key to type it
+			// takes it too, but its text comes from the input method.
+			if handled {
+				return
 			}
 			// Input methods see the key while a text input has the focus;
 			// they answer with insertText: or setMarkedText:.
-			if ime {
+			// A held key's repeats type it again where there is no text
+			// for press and hold's accents to replace, as a terminal's
+			// input, which takes text itself (no Client): the accents
+			// menu, holding the repeats back, would type nothing there.
+			if ime && s.input.Client == nil && sendBool(ev, "isARepeat") && !withheld {
+				if t := typedChars(stringOf(send(ev, "characters"))); t != "" {
+					s.insertText(t, nsRange{Location: nsNotFound})
+				}
+			} else if ime {
 				s.keyDown = true
-				send(self, "interpretKeyEvents:", uintptr(nsArray(ev)))
-				s.keyDown = false
+				if withheld {
+					s.withheld = &key
+				}
+				interpretKeys(self, ev)
+				s.keyDown, s.withheld = false, nil
+				if s.refused {
+					s.refused = false
+					s.discardComposition()
+				}
+			} else if text {
+				// Input methods off: the key types the characters of the
+				// layout, as winit's keys do without them.
+				if t := typedChars(stringOf(send(ev, "characters"))); t != "" {
+					s.insertText(t, nsRange{Location: nsNotFound})
+				}
 			}
 		}),
 		method("keyUp:", func(self id, _ objc.SEL, ev id) {
 			if s := b().surfaceOf(self); s != nil {
-				s.send(platform.SurfaceEvent{Kind: platform.KeyReleased, Key: eventKey(ev), Mods: eventMods(ev)})
+				s.send(platform.SurfaceEvent{Kind: platform.KeyReleased, Key: eventKey(ev), PhysicalKey: physicalKey(ev), Code: eventKeyCode(ev), Mods: eventMods(ev)})
 			}
 		}),
 		method("flagsChanged:", func(self id, _ objc.SEL, ev id) {
 			if s := b().surfaceOf(self); s != nil {
 				s.send(platform.SurfaceEvent{Kind: platform.ModifiersChanged, Mods: eventMods(ev)})
+				s.flagsChanged(ev)
 			}
 		}),
 		command("copy"), command("cut"), command("paste"), command("selectAll"), command("undo"), command("redo"), command("delete"),
 		method("pasteAsPlainText:", func(self id, _ objc.SEL, sender id) {
 			if s := b().surfaceOf(self); s != nil {
-				s.send(platform.SurfaceEvent{Kind: platform.SurfaceCommand, Text: "paste"})
+				s.send(platform.SurfaceEvent{Kind: platform.SurfaceCommand, Text: "pasteAndMatchStyle"})
 			}
 		}),
-		method("validateMenuItem:", func(self id, _ objc.SEL, item id) bool { return true }),
+		method("validateMenuItem:", func(self id, _ objc.SEL, item id) bool {
+			s := b().surfaceOf(self)
+			action := objc.SEL(send(item, "action"))
+			for selector, name := range contextSelectors {
+				if action == sel(selector) {
+					return s != nil && s.send(platform.SurfaceEvent{Kind: platform.SurfaceCommandEnabled, Text: name})
+				}
+			}
+			return true
+		}),
 
 		// NSTextInputClient
 		method("hasMarkedText", func(self id, _ objc.SEL) bool {
@@ -783,6 +1740,15 @@ func registerSurfaceClass() {
 			}
 		}),
 		method("validAttributesForMarkedText", func(self id, _ objc.SEL) id { return nsArray() }),
+		// NSTextContent: what the system's AutoFill offers the input with
+		// the focus, as a code from a message.
+		method("contentType", func(self id, _ objc.SEL) id {
+			if s := b().surfaceOf(self); s != nil {
+				return s.contentType()
+			}
+			return 0
+		}),
+		method("setContentType:", func(self id, _ objc.SEL, _ id) {}),
 		method("attributedSubstringForProposedRange:actualRange:", func(self id, _ objc.SEL, r nsRange, actual *nsRange) id {
 			if s := b().surfaceOf(self); s != nil {
 				return s.substring(r, actual)
@@ -796,11 +1762,13 @@ func registerSurfaceClass() {
 		}),
 		method("characterIndexForPoint:", func(self id, _ objc.SEL, p NSPoint) uint {
 			s := b().surfaceOf(self)
-			if s != nil && s.input.Client != nil {
-				window := msgRectToRect(s.w.win, sel("convertRectFromScreen:"), NSRect{Origin: p})
-				local := msgConvertRectView(self, sel("convertRect:fromView:"), window, 0)
-				if index, ok := s.input.Client.IndexForPoint(local.Origin.X, local.Origin.Y); ok {
-					return uint(index)
+			if s != nil {
+				if client := s.textInput().Client; client != nil {
+					window := msgRectToRect(s.w.win, sel("convertRectFromScreen:"), NSRect{Origin: p})
+					local := msgConvertRectView(self, sel("convertRect:fromView:"), window, 0)
+					if index, ok := client.IndexForPoint(local.Origin.X, local.Origin.Y); ok {
+						return uint(index)
+					}
 				}
 			}
 			return nsNotFound
@@ -810,8 +1778,9 @@ func registerSurfaceClass() {
 			if s == nil {
 				return cgRect{}
 			}
-			c := s.input.Caret
-			if client := s.input.Client; client != nil {
+			in := s.textInput()
+			c := in.Caret
+			if client := in.Client; client != nil {
 				rangeWanted := clientRange(r)
 				if rangeWanted == nil {
 					return cgRect{}
@@ -829,7 +1798,24 @@ func registerSurfaceClass() {
 			screen := msgRectToRect(s.w.win, sel("convertRectToScreen:"), inWindow)
 			return cgRect{X: screen.Origin.X, Y: screen.Origin.Y, W: screen.Size.Width, H: screen.Size.Height}
 		}),
-		method("doCommandBySelector:", func(self id, _ objc.SEL, cmd objc.SEL) {}),
+		// The input method passes on the key it was given (insertNewline:
+		// for Return, moveLeft: for the left arrow…), as the Korean one
+		// does once Return or an arrow committed the syllable it composed,
+		// and Backspace (deleteBackward:) once it has no jamo to take back:
+		// the content gets the key it held back, as a text view acts on
+		// the command. Input methods that keep the key, as Return choosing
+		// a candidate in Japanese or Chinese, do not ask for its command,
+		// or still compose; a key the content got already, or a command
+		// outside keyDown:, sends nothing.
+		method("doCommandBySelector:", func(self id, _ objc.SEL, cmd objc.SEL) {
+			s := b().surfaceOf(self)
+			if s == nil || s.withheld == nil || s.hasMarkedText() {
+				return
+			}
+			key := *s.withheld
+			s.withheld = nil
+			s.send(key)
+		}),
 	}...))
 }
 

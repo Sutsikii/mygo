@@ -40,6 +40,9 @@ func Negotiate(source, destination, suggested Operation) Operation {
 // DragOptions configures a native source. The default operation is copy.
 type DragOptions struct {
 	Operations Operation
+	// LocalOperations is the bitmask of operations allowed when the drag
+	// stays within this application. Zero uses Operations.
+	LocalOperations Operation
 	// Preview is copied at drag start. Hotspot is in image pixels; the
 	// preview is displayed in DIPs (one pixel per DIP).
 	Preview image.Image
@@ -53,8 +56,17 @@ type DragOptions struct {
 // Result reports the destination's final effect. None means no drop.
 type Result struct {
 	Operation Operation
-	Canceled  bool
-	Err       error
+	// Canceled reports that the drag ended without a drop: let go over
+	// no target, or canceled.
+	Canceled bool
+	// Escaped reports that a canceled drag was given up (Escape,
+	// Window.CancelDataDrag, or the source window closing), rather than
+	// let go over no target.
+	Escaped bool
+	// Point is where the drag ended, in screen coordinates, as
+	// Screen.CursorScreenPoint reports them.
+	Point image.Point
+	Err   error
 }
 
 // Offer describes a drag during hover, without reading its bytes.
@@ -62,6 +74,12 @@ type Offer struct {
 	Formats    []Format
 	Operations Operation
 	Suggested  Operation
+	// Files are the paths of the files dragged from another app, which
+	// macOS and Windows give before the drop without the files being read.
+	// It is nil for drags from this process, whose data providers run only
+	// once it drops, for drags of no files, and where the paths come only
+	// with the drop: on Linux, in browsers, and for promised files.
+	Files []string
 }
 
 // Preferred selects a format without requesting any representation bytes.

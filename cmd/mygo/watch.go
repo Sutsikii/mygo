@@ -17,6 +17,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/egoist/mygo/internal/i18ngen"
+	"github.com/egoist/mygo/internal/nativegen"
+	"github.com/egoist/mygo/internal/nativelib"
 )
 
 // buildInputs is what building the app reads, which is what mygo dev
@@ -25,11 +29,21 @@ import (
 type buildInputs struct {
 	sourceDirs []string // directories of compiled packages: their .go and .s files
 	fileDirs   []string // directories of embedded files: all their files
-	files      []string // go.mod and go.sum files, the configuration, the icon, entitlements
+	// embedTrees are the directories that //go:embed patterns name, which
+	// Go embeds whole: everything in them, subdirectories included.
+	embedTrees []string
+	files      []string // go.mod and go.sum files, the configuration, icons, entitlements
 	// resources is the resources directory: everything in it but the
 	// platform directories of other platforms.
 	resources string
 	trees     []string // the listed resources: everything in them
+	// natives are the sources of the native libraries that the app's
+	// packages build (see pluginFile): everything in them but what builds
+	// write.
+	natives []string
+	// generated are files the build writes itself, from inputs: the Go
+	// accessors of the catalogs.
+	generated []string
 }
 
 // listBuildInputs asks go list for the packages the app is built from,
@@ -37,7 +51,7 @@ type buildInputs struct {
 // change.
 func listBuildInputs(c *Config) (*buildInputs, error) {
 	var out, stderr bytes.Buffer
-	cmd := goCommand(c.root, nil, "list", "-e", "-deps", "-json=Dir,Standard,EmbedFiles,Module", c.Main)
+	cmd := goCommand(c.root, nil, "list", "-e", "-deps", "-json=Dir,Standard,EmbedPatterns,EmbedFiles,Module", c.Main)
 	cmd.Stdout, cmd.Stderr = &out, &stderr
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("go list: %v\n%s", err, strings.TrimSpace(stderr.String()))
@@ -50,11 +64,51 @@ func listBuildInputs(c *Config) (*buildInputs, error) {
 		files:     []string{filepath.Join(c.root, jsonConfig), filepath.Join(c.root, tsConfig)},
 		resources: c.path(resourcesDir),
 	}
+	// Workspace selection depends on the app's directory and GOWORK,
+	// so it cannot use the process-wide goEnv cache.
+	var work bytes.Buffer
+	workCmd := goCommand(c.root, nil, "env", "GOWORK")
+	workCmd.Stdout = &work
+	if err := workCmd.Run(); err != nil {
+		return nil, fmt.Errorf("go env GOWORK: %w", err)
+	}
+	if path := strings.TrimSpace(work.String()); path != "" && path != "off" {
+		in.files = append(in.files, path, path+".sum")
+	}
+	if icon := c.devIcon(); icon != "" {
+		in.files = append(in.files, c.path(icon))
+	}
 	if c.Icon != "" {
 		in.files = append(in.files, c.path(c.Icon))
 	}
+	for _, icon := range []string{c.IOS.DarkIcon, c.IOS.TintedIcon} {
+		if icon != "" {
+			in.files = append(in.files, c.path(icon))
+		}
+	}
+	for _, icon := range []string{c.MacOS.Icon, c.Windows.Icon} {
+		if icon == "" {
+			continue
+		}
+		// Watch the missing sibling too, so adding it switches the dev icon.
+		icons := []string{c.path(icon), c.path(devIconPath(icon))}
+		if strings.EqualFold(filepath.Ext(icon), ".icon") {
+			in.trees = append(in.trees, icons...)
+		} else {
+			in.files = append(in.files, icons...)
+		}
+	}
+	if a := c.Android.AdaptiveIcon; a != nil {
+		in.files = append(in.files, c.path(a.Foreground))
+	}
+	if l := c.IOS.LaunchScreen; l != nil && l.Image != "" {
+		in.files = append(in.files, c.path(l.Image))
+	}
 	if c.MacOS.Entitlements != "" {
 		in.files = append(in.files, c.path(c.MacOS.Entitlements))
+	}
+	if c.MacOS.ProvisioningProfile != "" {
+		in.files = append(in.files, c.path(c.MacOS.ProvisioningProfile))
 	}
 	for _, f := range c.MacOS.HelperEntitlements {
 		in.files = append(in.files, c.path(f))
@@ -62,13 +116,21 @@ func listBuildInputs(c *Config) (*buildInputs, error) {
 	for _, p := range c.Resources {
 		in.trees = append(in.trees, c.path(p))
 	}
+	if c.I18n != nil {
+		// The catalogs, which the app embeds once it imports them, and the
+		// TypeScript module is made of; not the accessors written from them.
+		dir := c.path(c.I18n.Dir)
+		in.fileDirs = append(in.fileDirs, dir)
+		in.generated = append(in.generated, filepath.Join(dir, i18ngen.GoFile))
+	}
 	dec := json.NewDecoder(&out)
 	for {
 		var p struct {
-			Dir        string
-			Standard   bool
-			EmbedFiles []string
-			Module     *struct{ GoMod string }
+			Dir           string
+			Standard      bool
+			EmbedPatterns []string
+			EmbedFiles    []string
+			Module        *struct{ GoMod string }
 		}
 		if err := dec.Decode(&p); errors.Is(err, io.EOF) {
 			break
@@ -79,20 +141,65 @@ func listBuildInputs(c *Config) (*buildInputs, error) {
 			continue
 		}
 		in.sourceDirs = append(in.sourceDirs, p.Dir)
+		if nativegen.IsModule(p.Dir) {
+			// A native module: its implementations, as the libraries
+			// below, and its Swift package's plists, but not what mygo dev
+			// generates from its interfaces.
+			swift := filepath.Join(p.Dir, "swift")
+			in.files = append(in.files, filepath.Join(swift, "Info.plist"), filepath.Join(swift, "Entitlements.plist"))
+			for _, lang := range nativegen.Langs {
+				in.natives = append(in.natives, filepath.Join(p.Dir, lang))
+			}
+			if m, err := nativegen.Load(p.Dir); err == nil {
+				in.generated = append(in.generated, filepath.Join(p.Dir, nativegen.GeneratedGo(m.Package)))
+				for _, lang := range nativegen.Langs {
+					in.generated = append(in.generated, nativegen.GeneratedFile(m, lang))
+				}
+			}
+		}
 		for _, f := range p.EmbedFiles {
 			path := filepath.Join(p.Dir, f)
 			in.files = append(in.files, path)
 			in.fileDirs = append(in.fileDirs, filepath.Dir(path))
 		}
+		in.embedTrees = append(in.embedTrees, embeddedDirs(p.Dir, p.EmbedPatterns)...)
 		if p.Module != nil && p.Module.GoMod != "" && !outside(filepath.Dir(p.Module.GoMod)) {
 			in.files = append(in.files, p.Module.GoMod, filepath.Join(filepath.Dir(p.Module.GoMod), "go.sum"))
 		}
+		manifest := filepath.Join(p.Dir, pluginFile)
+		if data, err := os.ReadFile(manifest); err == nil {
+			in.files = append(in.files, manifest)
+			if m, err := nativelib.Parse(data); err == nil {
+				for _, l := range m.Libraries {
+					if l.Build != nil {
+						_, dir := l.Build.Tool()
+						in.natives = append(in.natives, filepath.Join(p.Dir, filepath.FromSlash(dir)))
+					}
+				}
+			}
+		}
 	}
-	for _, s := range []*[]string{&in.sourceDirs, &in.fileDirs, &in.files, &in.trees} {
+	for _, s := range []*[]string{&in.sourceDirs, &in.fileDirs, &in.embedTrees, &in.files, &in.trees, &in.natives} {
 		slices.Sort(*s)
 		*s = slices.Compact(*s)
 	}
 	return in, nil
+}
+
+// embeddedDirs returns the directories of the package in dir that its
+// //go:embed patterns match, which Go embeds with all they hold.
+func embeddedDirs(dir string, patterns []string) []string {
+	var dirs []string
+	fsys := os.DirFS(dir)
+	for _, p := range patterns {
+		matches, _ := fs.Glob(fsys, strings.TrimPrefix(p, "all:"))
+		for _, m := range matches {
+			if info, err := fs.Stat(fsys, m); err == nil && info.IsDir() {
+				dirs = append(dirs, filepath.Join(dir, filepath.FromSlash(m)))
+			}
+		}
+	}
+	return dirs
 }
 
 var goEnvCache sync.Map
@@ -130,7 +237,9 @@ func (w *watcher) set(in *buildInputs) {
 
 func (in *buildInputs) equal(o *buildInputs) bool {
 	return slices.Equal(in.sourceDirs, o.sourceDirs) && slices.Equal(in.fileDirs, o.fileDirs) &&
-		slices.Equal(in.files, o.files) && in.resources == o.resources && slices.Equal(in.trees, o.trees)
+		slices.Equal(in.embedTrees, o.embedTrees) &&
+		slices.Equal(in.files, o.files) && in.resources == o.resources && slices.Equal(in.trees, o.trees) &&
+		slices.Equal(in.natives, o.natives) && slices.Equal(in.generated, o.generated)
 }
 
 // snapshot stamps each input with what tells that it changed: "-" when it
@@ -138,6 +247,9 @@ func (in *buildInputs) equal(o *buildInputs) bool {
 func snapshot(in *buildInputs) map[string]string {
 	s := map[string]string{}
 	add := func(path string, info os.FileInfo) {
+		if slices.Contains(in.generated, path) {
+			return
+		}
 		s[path] = fmt.Sprintf("%v %d %d", info.Mode(), info.Size(), info.ModTime().UnixNano())
 	}
 	list := func(dir string, keep func(name string) bool) {
@@ -160,6 +272,21 @@ func snapshot(in *buildInputs) map[string]string {
 		// Builds write their Windows resources into the main package,
 		// which may embed files too.
 		list(dir, func(name string) bool { return !mygoSyso(name) })
+	}
+	for _, dir := range in.embedTrees {
+		// A file in a new subdirectory is embedded too, and inputs only
+		// refresh after a build, so the trees are watched whole.
+		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			switch {
+			case err != nil:
+				s[path] = "-"
+			case !d.IsDir() && !mygoSyso(d.Name()):
+				if info, err := d.Info(); err == nil {
+					add(path, info)
+				}
+			}
+			return nil
+		})
 	}
 	for _, f := range in.files {
 		if info, err := os.Stat(f); err == nil {
@@ -208,6 +335,23 @@ func snapshot(in *buildInputs) map[string]string {
 	}
 	for _, t := range in.trees {
 		tree(t)
+	}
+	for _, dir := range in.natives {
+		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			switch {
+			case err != nil:
+				s[path] = "-"
+			case path != dir && nativelib.Skipped(d.Name()):
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+			case !d.IsDir():
+				if info, err := d.Info(); err == nil {
+					add(path, info)
+				}
+			}
+			return nil
+		})
 	}
 	return s
 }

@@ -1,3 +1,5 @@
+//go:build !js
+
 package mygo
 
 import (
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/internal/platform"
+	"github.com/egoist/mygo/internal/wait"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 )
@@ -23,7 +26,7 @@ func clipboardRelease(t *testing.T, ch <-chan bool) {
 		if !main {
 			t.Fatal("release hook ran off the main thread")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(wait.Guard):
 		t.Fatal("clipboard providers were not released")
 	}
 }
@@ -169,7 +172,7 @@ func TestClipboardProviderFailures(t *testing.T) {
 
 func TestClipboardOwnershipAndWindowClosure(t *testing.T) {
 	t.Cleanup(Clipboard.Clear)
-	w, _ := testWindow(t, WindowOptions{Content: ui.View(func(c *ui.Context) { ui.Box(c) })})
+	w, _ := testWindow(t, WindowOptions{Content: ui.View(func() { ui.Box() })})
 	ch := make(chan bool, 4)
 	var calls atomic.Int32
 	d := transfer.New(transfer.NewItem(transfer.Lazy(transfer.Text, func() ([]byte, error) { calls.Add(1); return []byte("application-owned"), nil })))
@@ -266,5 +269,20 @@ func TestClipboardReleaseWaitsForNestedStorage(t *testing.T) {
 	onMain(func() { fb.ClipboardDuringFlush = nil })
 	if !released.Load() || Clipboard.ReadText() != "next" {
 		t.Fatal("release hook did not run safely after flush")
+	}
+}
+
+func TestClipboardConcealed(t *testing.T) {
+	t.Cleanup(Clipboard.Clear)
+	concealed := func() bool { return onMainValue(func() bool { return fb.ClipboardConcealed }) }
+	if err := Clipboard.Write(transfer.TextData("hunter2"), ClipboardOptions{Concealed: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !concealed() || Clipboard.ReadText() != "hunter2" {
+		t.Fatal("the mark did not reach the backend with the text")
+	}
+	Clipboard.WriteText("plain")
+	if concealed() {
+		t.Fatal("an ordinary write kept the mark")
 	}
 }

@@ -13,9 +13,9 @@ import (
 // Mask, the blur fades along a gradient, a progressive blur, as under a
 // bar that content scrolls under (ScrollEdge is macOS's own effect there):
 //
-//	ui.Row(c).Absolute().Top(0).Left(0).Right(0).Height(56).Material(glass.Blur{
+//	ui.Row().Style(bar).Material(glass.Blur{
 //		Radius: 12,
-//		Mask:   &ui.LinearGradient{From: ui.RGB(0, 0, 0), To: ui.Transparent, Angle: 180},
+//		Mask:   &ui.LinearGradient{From: s.RGB(0, 0, 0), To: s.Transparent, Angle: 180},
 //	})
 type Blur struct {
 	// Radius is how much what shows through blurs, in DIPs: the standard
@@ -96,6 +96,12 @@ func blurLevels(least, most float32) []blurLevel {
 func paintBlur(p *ui.Painter, box ui.Rect, radii [4]float32, b Blur) {
 	s := p.Scale()
 	if box.W <= 0 || box.H <= 0 {
+		return
+	}
+	if p.Preferences().ReduceTransparency {
+		// What a blur is for, the content under a bar reading through it,
+		// is transparency: the desktop asks for an opaque bar instead.
+		p.FillRadii(box, radii, p.Theme().Background)
 		return
 	}
 	// The rectangle of the element, in pixels, as the painter snaps it.
@@ -261,6 +267,7 @@ func (px *blurPixels) weight(x, y float32) float32 {
 // sampleRGBA returns the backdrop at (x, y) with its alpha, premultiplied,
 // as BackdropImage.Sample does its color, and the shaders' blurSample.
 func sampleRGBA(b *scene.BackdropImage, x, y float32) [4]float32 {
+	x, y = b.Transform.Point(x, y)
 	k := float32(b.Down)
 	u := (x-float32(b.Area.Min.X))/k - 0.5
 	v := (y-float32(b.Area.Min.Y))/k - 0.5

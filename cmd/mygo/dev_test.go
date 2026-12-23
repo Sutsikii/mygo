@@ -2,9 +2,10 @@ package main
 
 import (
 	"bytes"
-	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -15,12 +16,17 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/egoist/mygo/internal/wait"
 )
 
 // TestMain lets the test binary play a development build of an app for
-// the launch tests, and mygo for makensis, which runs it to sign
-// uninstallers.
+// the launch tests, and mygo for the doctor and uninstaller signing tests.
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "doctor" {
+		main()
+		os.Exit(0)
+	}
 	if len(os.Args) > 1 && os.Args[1] == "sign-uninstaller" {
 		if err := runSignUninstaller(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "mygo:", err)
@@ -30,6 +36,9 @@ func TestMain(m *testing.M) {
 	}
 	switch os.Getenv("MYGO_FAKE_APP") {
 	case "":
+		// The builds of native libraries stay out of the user's cache;
+		// the tests of the cache name their own.
+		os.Setenv("MYGO_NATIVE_CACHE", "off")
 		os.Exit(m.Run())
 	case "run":
 		// Like an app mygo dev launched: run until SIGTERM.
@@ -38,10 +47,49 @@ func TestMain(m *testing.M) {
 		}
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGTERM)
+		if ready := os.Getenv("MYGO_FAKE_READY"); ready != "" {
+			if err := os.WriteFile(ready, nil, 0o600); err != nil {
+				os.Exit(2)
+			}
+		}
 		<-sig
 		os.Exit(0)
 	case "exit":
 		os.Exit(3)
+	case "relaunch":
+		// Like an app whose App.Relaunch passed arguments (devRelaunch in
+		// package mygo): it writes them, each ended with NUL, and exits.
+		var b []byte
+		for _, a := range []string{"--reason", "a b", ""} {
+			b = append(append(b, a...), 0)
+		}
+		if os.WriteFile(os.Getenv("MYGO_DEV_RELAUNCH"), b, 0o600) != nil {
+			os.Exit(2)
+		}
+		os.Exit(devRelaunchCode)
+	case "spawn-output-child":
+		child := fakeChild(os.Args[0], "hold-output")
+		switch os.Getenv("MYGO_FAKE_OUTPUT") {
+		case "stdout":
+			child.Stdout = os.Stdout
+		case "stderr":
+			child.Stderr = os.Stderr
+		case "both":
+			child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		}
+		if err := child.Start(); err != nil {
+			os.Exit(2)
+		}
+		os.Exit(0)
+	case "hold-output":
+		conn, err := net.Dial("tcp", os.Getenv("MYGO_FAKE_OUTPUT_ADDRESS"))
+		if err != nil {
+			os.Exit(2)
+		}
+		// Stay alive, holding inherited output open, until the test ends.
+		_, _ = io.Copy(io.Discard, conn)
+		conn.Close()
+		os.Exit(0)
 
 	case "hang":
 		signal.Ignore(syscall.SIGTERM)
@@ -77,14 +125,18 @@ func TestDevLaunch(t *testing.T) {
 	s := &devSession{root: t.TempDir()}
 
 	t.Setenv("MYGO_FAKE_APP", "run")
+	ready := filepath.Join(s.root, "ready")
+	t.Setenv("MYGO_FAKE_READY", ready)
 	p, err := s.launch(os.Args[0])
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(p.stop)
+	wait.Until(t, "the build installed its signal handler", func() bool { return fileExists(ready) })
 	select {
 	case <-p.done:
 		t.Fatalf("the build exited: %v", p.err)
-	case <-time.After(200 * time.Millisecond):
+	default:
 	}
 	p.stop()
 	if p.err != nil {
@@ -101,7 +153,7 @@ func TestDevLaunch(t *testing.T) {
 		if p.err == nil || !strings.Contains(p.err.Error(), "exit status 3") {
 			t.Errorf("exit: %v", p.err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(wait.Guard):
 		t.Fatal("the exit of a build went unnoticed")
 	}
 
@@ -110,15 +162,89 @@ func TestDevLaunch(t *testing.T) {
 	if p, err = s.launch(os.Args[0]); err != nil {
 		t.Fatal(err)
 	}
+	// stop returns once it has killed it, after the grace: the test's
+	// timeout is the guard against a stop that waits for it forever. The
+	// build may yet die of SIGTERM, when that comes before it ignores it.
 	stopGrace = 200 * time.Millisecond
-	start := time.Now()
 	p.stop()
-	if d := time.Since(start); d > 3*time.Second {
-		t.Errorf("a hanging build took %v to be killed", d)
+	if p.err == nil {
+		t.Error("a build killed exited cleanly")
+	}
+}
+
+// TestDevRelaunchArgs: a build that mygo.App.Relaunch asks to start again
+// with arguments is started with them, once.
+func TestDevRelaunchArgs(t *testing.T) {
+	s := &devSession{root: t.TempDir()}
+	t.Setenv("MYGO_FAKE_APP", "relaunch")
+	p, err := s.launch(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait.For(t, "the build to exit", p.done)
+	var exit *exec.ExitError
+	if !errors.As(p.err, &exit) || exit.ExitCode() != devRelaunchCode {
+		t.Fatalf("exit: %v", p.err)
+	}
+	args := s.takeRelaunchArgs()
+	if want := []string{"--reason", "a b", ""}; !slices.Equal(args, want) {
+		t.Errorf("relaunch arguments %q, want %q", args, want)
+	}
+	if again := s.takeRelaunchArgs(); again != nil {
+		t.Errorf("taken twice: %q", again)
+	}
+	t.Setenv("MYGO_FAKE_APP", "exit")
+	if p, err = s.launch(os.Args[0], args...); err != nil {
+		t.Fatal(err)
+	}
+	wait.For(t, "the build to exit", p.done)
+	if !slices.Equal(p.cmd.Args[1:], args) {
+		t.Errorf("started with %q, want %q", p.cmd.Args[1:], args)
+	}
+}
+
+// A child can outlive the app and keep either or both output pipes open.
+// Waiting for the app must still finish without waiting for that child.
+func TestDevLaunchInheritedOutput(t *testing.T) {
+	for _, output := range []string{"none", "stdout", "stderr", "both"} {
+		t.Run(output, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			t.Setenv("MYGO_FAKE_APP", "spawn-output-child")
+			t.Setenv("MYGO_FAKE_OUTPUT", output)
+			t.Setenv("MYGO_FAKE_OUTPUT_ADDRESS", ln.Addr().String())
+			type accepted struct {
+				conn net.Conn
+				err  error
+			}
+			connected := make(chan accepted, 1)
+			go func() {
+				conn, err := ln.Accept()
+				connected <- accepted{conn, err}
+			}()
+			s := &devSession{root: t.TempDir()}
+			p, err := s.launch(os.Args[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			child := wait.For(t, "the child to connect", connected)
+			if child.err != nil {
+				t.Fatal(child.err)
+			}
+			defer child.conn.Close()
+			wait.For(t, "the app's exit to be reported while its child holds output open", p.done)
+			if p.err != nil {
+				t.Fatalf("app exit: %v", p.err)
+			}
+		})
 	}
 }
 
 func TestWatcher(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	// put writes a file in dir at once, as editors save files: the watcher
 	// must not see it, or the directories made for it, half written, which
@@ -144,21 +270,21 @@ func TestWatcher(t *testing.T) {
 	put("main.go", "package main")
 	w := &watcher{}
 	w.set(&buildInputs{sourceDirs: []string{dir}})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	changes := w.watch(ctx, 20*time.Millisecond)
 	var reported []string // the paths of the last change
 	expect := func(changed bool, what string) {
 		t.Helper()
+		if changed {
+			reported = wait.For(t, what+" reported", changes)
+			return
+		}
+		// Nothing comes for a while: a busy machine may only make this
+		// miss a spurious change, never fail a right watcher.
 		select {
 		case reported = <-changes:
-			if !changed {
-				t.Fatalf("%s: change reported", what)
-			}
+			t.Fatalf("%s: change reported", what)
 		case <-time.After(300 * time.Millisecond):
-			if changed {
-				t.Fatalf("%s: change not reported", what)
-			}
 		}
 	}
 	expect(false, "nothing")
@@ -195,6 +321,18 @@ func TestWatcher(t *testing.T) {
 	expect(false, "resources of a build removed")
 	put("index.html", "x")
 	expect(true, "new embedded file")
+	// Their subdirectories are not, unless embedded: an app's main
+	// package embeds files beside its frontend's sources and
+	// node_modules, which the dev server serves.
+	put("web/src/app.ts", "x")
+	expect(false, "file beside embedded files, in a subdirectory")
+	// Embedded directories are watched whole, new subdirectories too.
+	w.set(&buildInputs{sourceDirs: []string{dir}, embedTrees: []string{filepath.Join(dir, "web")}})
+	expect(false, "embedded directory")
+	put("web/src/app.ts", "y")
+	expect(true, "edited file in an embedded directory")
+	put("web/assets/new/logo.svg", "x")
+	expect(true, "file in a new subdirectory of an embedded directory")
 	w.set(&buildInputs{sourceDirs: []string{dir}})
 	expect(false, "new inputs")
 
@@ -270,6 +408,7 @@ func TestReadDir(t *testing.T) {
 func TestListBuildInputs(t *testing.T) {
 	root, _ := filepath.Abs("../..")
 	c := &Config{root: root, Main: "./cmd/mygo", Icon: "icon.png", Resources: []string{"notes"},
+		IOS:   IOS{DarkIcon: "art/dark.png", TintedIcon: "art/tinted.png"},
 		MacOS: MacOS{Entitlements: "app.plist", HelperEntitlements: map[string]string{"bin/tool": "tool.plist"}}}
 	in, err := listBuildInputs(c)
 	if err != nil {
@@ -284,6 +423,7 @@ func TestListBuildInputs(t *testing.T) {
 		}
 	}
 	for _, f := range []string{filepath.Join(root, "go.mod"), filepath.Join(root, "mygo.json"), filepath.Join(root, "icon.png"),
+		filepath.Join(root, "art", "dark.png"), filepath.Join(root, "art", "tinted.png"),
 		filepath.Join(root, "app.plist"), filepath.Join(root, "tool.plist")} {
 		if !slices.Contains(in.files, f) {
 			t.Errorf("files lacks %s: %q", f, in.files)
@@ -295,6 +435,16 @@ func TestListBuildInputs(t *testing.T) {
 	// The CLI embeds its project template.
 	if !slices.Contains(in.fileDirs, filepath.Join(root, "cmd", "mygo", "template", "web")) {
 		t.Errorf("fileDirs lacks the embedded template: %q", in.fileDirs)
+	}
+	// It embeds the template's directory whole, with all:, and its
+	// skills, but not the directory of its other embedded files.
+	for _, d := range []string{filepath.Join(root, "cmd", "mygo", "template"), filepath.Join(root, "cmd", "mygo", "skills")} {
+		if !slices.Contains(in.embedTrees, d) {
+			t.Errorf("embedTrees lacks %s: %q", d, in.embedTrees)
+		}
+	}
+	if slices.Contains(in.embedTrees, filepath.Join(root, "cmd", "mygo")) {
+		t.Errorf("embedTrees has cmd/mygo, which embeds only files: %q", in.embedTrees)
 	}
 }
 
@@ -385,5 +535,100 @@ func TestDevConfig(t *testing.T) {
 	d := devConfig(c)
 	if d.Name != "Todo Dev" || d.Identifier != "dev.mygo.todo.dev" || c.Name != "Todo" {
 		t.Errorf("devConfig = %q %q (original %q)", d.Name, d.Identifier, c.Name)
+	}
+}
+
+// The development app wears the icon's -dev sibling, when it exists, which
+// does not ship among the resources.
+func TestDevIcon(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"mygo.json":          `{"name": "Todo"}`,
+		"resources/icon.png": string(defaultIcon()),
+	})
+	c, err := loadConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := devConfig(c); d.Icon != c.Icon {
+		t.Errorf("without icon-dev.png, the dev app's icon is %q, want the app's %q", d.Icon, c.Icon)
+	}
+	writeFiles(t, dir, map[string]string{"resources/icon-dev.png": string(defaultIcon())})
+	if d, want := devConfig(c), filepath.Join("resources", "icon-dev.png"); d.Icon != want || c.Icon == want {
+		t.Errorf("dev icon %q (the app's %q), want %q", d.Icon, c.Icon, want)
+	}
+	list, err := c.resources("darwin", "arm64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range list {
+		if r.name == "icon-dev.png" {
+			t.Error("the dev icon ships among the resources")
+		}
+	}
+	// Beside an icon the configuration names, too.
+	writeFiles(t, dir, map[string]string{
+		"mygo.json":        `{"name": "Todo", "icon": "art/logo.png"}`,
+		"art/logo.png":     string(defaultIcon()),
+		"art/logo-dev.png": string(defaultIcon()),
+	})
+	if c, err = loadConfig(dir); err != nil {
+		t.Fatal(err)
+	}
+	if d := devConfig(c); d.Icon != "art/logo-dev.png" {
+		t.Errorf("dev icon %q, want art/logo-dev.png", d.Icon)
+	}
+}
+
+func TestDevDesktopEntry(t *testing.T) {
+	data := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", data)
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"icon.png": string(defaultIcon()), "icon-dev.png": string(defaultIcon())})
+	c := &Config{root: dir, Name: "Desk Test", Identifier: "com.example.desk", Icon: "icon.png", URLSchemes: []string{"desk"}}
+	c.applyDefaults()
+	dc := devConfig(c)
+	exe := filepath.Join(dir, "my build", "desk-test-dev")
+	s := &devSession{root: dir}
+	if err := s.installDesktopEntry(dc, exe); err != nil {
+		t.Fatal(err)
+	}
+	icon := exe + ".png"
+	entry := filepath.Join(data, "applications", "desk-test-dev.desktop")
+	b, err := os.ReadFile(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Name=Desk Test Dev\n", "Exec=\"" + strings.ReplaceAll(exe, `\`, `\\\\`) + "\"\n", "Icon=" + icon + "\n", "StartupWMClass=desk-test-dev\n", "NoDisplay=true\n"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("the entry has no %q:\n%s", want, b)
+		}
+	}
+	if strings.Contains(string(b), "MimeType=") {
+		t.Errorf("the entry claims the app's URLs:\n%s", b)
+	}
+	if _, err := os.Stat(icon); err != nil {
+		t.Fatal(err)
+	}
+
+	old := time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, f := range []string{icon, entry} {
+		if err := os.Chtimes(f, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.installDesktopEntry(dc, exe); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{icon, entry} {
+		if st, err := os.Stat(f); err != nil || !st.ModTime().Equal(old) {
+			t.Errorf("%s was written again", f)
+		}
+	}
+
+	s.removeDesktopEntry()
+	if _, err := os.Stat(entry); !os.IsNotExist(err) {
+		t.Errorf("%s is left: %v", entry, err)
 	}
 }

@@ -12,15 +12,57 @@ JavaScript package whose functions call them. The app uses the Go half with
   makes, with headers on the handshake.
 - [SQLite](plugins/sqlite.md): local databases, parameterized queries and
   atomic transactions, using SQLite's C engine compiled with Zig, without cgo.
+- [Watch](plugins/watch.md): changes to files, in the directories the app
+  lets pages watch.
 - [Updater](plugins/updater.md): an update window in the manner of
   Sparkle, which checks for updates and offers to install them. It is all
-  Go, and its window is a web page or, for apps of native UI, native UI.
+  Go, and its window is drawn in native UI, with no webview.
 - [Terminal](plugins/terminal.md): a terminal for native UI, a view that
   runs the shell or any program with Ghostty's terminal emulator. It is
   all Go, with a native library that the CLI puts into apps.
 - [Glass](plugins/glass.md): Liquid Glass for native UI, as macOS draws
   it, on every platform, with macOS's scroll edges and backdrop blurs. It
   is all Go, with shaders of its own.
+- [Game](plugins/game.md): what games need beyond what apps do, opt-in:
+  a game loop in fixed steps with its input, a camera, and gamepads in
+  one standard layout. It is all Go.
+- [Loading](plugins/loading.md): loading.dev's 29 loading indicators for
+  native UI, as they look and move in browsers. It is all Go.
+- [Lottie](plugins/lottie.md): Lottie animations for native UI, a subset
+  of Lottie JSON that MyGo draws and plays: shapes, solids, parents and
+  precompositions. It is all Go.
+- [SF Symbols](plugins/sfsymbols.md): Apple's SF Symbols for native UI on
+  macOS, drawn by the system. It is all Go.
+- [Automation](plugins/automation.md): a socket through which another
+  process, an end-to-end test runner or an agent, drives the running app:
+  its windows, the elements of their native UI, input, menus, scripts in
+  pages and screenshots. It is all Go, opt-in, and left out of release
+  builds; `mygo-automation` is its command line client for agents.
+- [PermissionFlow](plugins/permissionflow.md): the permissions the system
+  keeps for the user to give, such as Accessibility, Screen Recording and
+  the microphone: checked, asked for, and a guide to adding the app in
+  System Settings, after PermissionFlow. It is all Go.
+- [Render](plugins/render.md): videos of native UI, as Remotion makes
+  them of pages: a view follows the number of each frame, drawn on the
+  GPU and encoded with the system's encoders, with sound. It is all Go.
+- [Audio Capture](plugins/audiocapture.md): zero-cgo microphone and system
+  audio loopback recording with real-time PCM streaming, anti-aliased
+  resampling, live VU metering, waveform peaks, VAD, and streaming WAV export,
+  for Go, native UI, and web pages (`@mygo-plugins/audiocapture`).
+- Preferences (`plugins/preferences`): small values an app keeps between
+  its runs, as UserDefaults and SharedPreferences do, in a JSON file in
+  the app's data directory. A `Set` or `Delete` that can't write the file
+  returns its error and changes nothing. It is all Go.
+- Camera (`plugins/camera`): on phones a camera's live preview in native
+  UI, its photos and the QR codes it sees ([Phones](mobile/plugins.md)).
+  `camera.ReadCodes` reads the QR codes in an image's bytes, a screenshot
+  or a pasted or picked image, on macOS as on iOS (Vision) and Android
+  (ZXing); on Windows, Linux and in browsers it reports
+  `errors.ErrUnsupported` for now. It waits for the system's reader: call
+  it off the main goroutine.
+- [Screen capture](plugins/screencapture.md): screenshots of displays and
+  windows, and recordings of them as frames, with ScreenCaptureKit,
+  Windows.Graphics.Capture and PipeWire. It is all Go.
 
 ## Using plugins
 

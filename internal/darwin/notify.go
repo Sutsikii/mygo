@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin && !ios
 
 package darwin
 
@@ -16,6 +16,8 @@ import (
 var (
 	mainQueueMu sync.Mutex
 	mainQueue   []func()
+	// Registered by NewNotification so apps without senders do not link Intents.
+	prepareCommunication func(*Backend, *platform.Notification, id, func(error)) bool
 )
 
 // runOnMain runs fn on the main thread; used by callbacks the system
@@ -29,20 +31,37 @@ func (b *Backend) runOnMain(fn func()) {
 }
 
 // post runs fn on the main thread after the current event, even when
-// called there.
+// called there. Like loop.post, only the empty-to-nonempty transition wakes
+// the run loop; drainMainQueue re-signals while items remain so nested modal
+// loops still see queued work.
 func (b *Backend) post(fn func()) {
 	mainQueueMu.Lock()
 	mainQueue = append(mainQueue, fn)
+	first := len(mainQueue) == 1
 	mainQueueMu.Unlock()
-	b.Signal()
+	if first {
+		b.Signal()
+	}
 }
 
+// drainMainQueue runs the functions posted, one at a time, as loop.drain
+// does: one running a loop of its own, as a frame showing a modal dialog
+// does (drawSoon), leaves those behind it to that loop, signaled again.
 func drainMainQueue() {
-	mainQueueMu.Lock()
-	q := mainQueue
-	mainQueue = nil
-	mainQueueMu.Unlock()
-	for _, fn := range q {
+	for {
+		mainQueueMu.Lock()
+		if len(mainQueue) == 0 {
+			mainQueueMu.Unlock()
+			return
+		}
+		fn := mainQueue[0]
+		mainQueue[0] = nil
+		mainQueue = mainQueue[1:]
+		more := len(mainQueue) > 0
+		mainQueueMu.Unlock()
+		if more {
+			theBackend.Signal()
+		}
 		fn()
 	}
 }
@@ -53,7 +72,13 @@ func registerNotificationDelegate() {
 	}
 	classDef("MyGoNotificationDelegate", "NSObject", []string{"UNUserNotificationCenterDelegate"}, []objc.MethodDef{
 		method("userNotificationCenter:willPresentNotification:withCompletionHandler:", func(self id, _ objc.SEL, center, n id, handler uintptr) {
-			// Show banners even while the app is in the foreground.
+			// Show banners even while the app is in the foreground, but for
+			// a passive notification, which goes to the list alone.
+			content := send(send(n, "request"), "content")
+			if respondsTo(content, "interruptionLevel") && sendInt(content, "interruptionLevel") == unInterruptionLevelPassive {
+				callBlock(handler, 1<<3) // list
+				return
+			}
 			callBlock(handler, 1<<1|1<<3|1<<4) // sound | list | banner
 		}),
 		method("userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:", func(self id, _ objc.SEL, center, resp id, handler uintptr) {
@@ -138,6 +163,7 @@ func (b *Backend) ShowNotification(n *platform.Notification, done func(error)) {
 // addNotification gives the system a request to show a notification. Its
 // trigger is nil, which shows it at once.
 func (b *Backend) addNotification(n *platform.Notification, done func(error)) {
+	b.cancelPreparingNotification(n.ID)
 	withPool(func() {
 		content := autorelease(alloc("UNMutableNotificationContent"))
 		send(content, "setTitle:", uintptr(nsString(n.Title)))
@@ -151,17 +177,55 @@ func (b *Backend) addNotification(n *platform.Notification, done func(error)) {
 		if n.Group != "" {
 			send(content, "setThreadIdentifier:", uintptr(nsString(n.Group)))
 		}
-		req := send(class("UNNotificationRequest"), "requestWithIdentifier:content:trigger:",
-			uintptr(nsString(n.ID)), uintptr(content), 0)
-		blk := newBlock(func(_ objc.Block, nsErr id) {
-			// The error is the caller's only while the block runs.
-			var err error
-			withPool(func() { err = notificationError(nsErr) })
-			b.runOnMain(func() { done(err) })
-		})
-		send(notificationCenter(), "addNotificationRequest:withCompletionHandler:", uintptr(req), uintptr(blk))
-		blk.Release()
+		if n.Level != platform.NotificationActive && respondsTo(content, "setInterruptionLevel:") { // macOS 12+
+			send(content, "setInterruptionLevel:", interruptionLevel(n.Level))
+		}
+		if len(n.Image) > 0 && attachNotificationImage != nil {
+			done = attachNotificationImage(content, n.Image, done)
+		}
+		if n.Sender != nil && prepareCommunication != nil && prepareCommunication(b, n, content, done) {
+			return
+		}
+		b.submitNotification(n, content, done)
 	})
+}
+
+// UNNotificationInterruptionLevel's values (macOS 12+).
+const (
+	unInterruptionLevelPassive       = 0
+	unInterruptionLevelActive        = 1
+	unInterruptionLevelTimeSensitive = 2
+)
+
+// interruptionLevel is the UNNotificationInterruptionLevel of a level.
+func interruptionLevel(l platform.NotificationLevel) uintptr {
+	switch l {
+	case platform.NotificationPassive:
+		return unInterruptionLevelPassive
+	case platform.NotificationTimeSensitive:
+		return unInterruptionLevelTimeSensitive
+	}
+	return unInterruptionLevelActive
+}
+
+func (b *Backend) submitNotification(n *platform.Notification, content id, done func(error)) {
+	req := send(class("UNNotificationRequest"), "requestWithIdentifier:content:trigger:",
+		uintptr(nsString(n.ID)), uintptr(content), 0)
+	blk := newBlock(func(_ objc.Block, nsErr id) {
+		// The error is the caller's only while the block runs.
+		var err error
+		withPool(func() { err = notificationError(nsErr) })
+		b.runOnMain(func() { done(err) })
+	})
+	send(notificationCenter(), "addNotificationRequest:withCompletionHandler:", uintptr(req), uintptr(blk))
+	blk.Release()
+}
+
+func (b *Backend) cancelPreparingNotification(ident string) {
+	if cancel := b.notifyPreparing[ident]; cancel != nil {
+		delete(b.notifyPreparing, ident)
+		cancel()
+	}
 }
 
 // unErrorNotificationsNotAllowed is UNErrorCodeNotificationsNotAllowed.
@@ -179,6 +243,7 @@ func notificationError(err id) error {
 }
 
 func (b *Backend) RemoveNotification(ident string) {
+	b.cancelPreparingNotification(ident)
 	if !b.NotificationsSupported() {
 		return
 	}
@@ -201,6 +266,11 @@ func (b *Backend) RemoveNotification(ident string) {
 }
 
 func (b *Backend) RemoveAllNotifications() {
+	preparing := b.notifyPreparing
+	b.notifyPreparing = nil
+	for _, cancel := range preparing {
+		cancel()
+	}
 	if !b.NotificationsSupported() {
 		return
 	}

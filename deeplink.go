@@ -5,7 +5,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -54,12 +53,23 @@ var registeredSchemes struct {
 	set map[string]bool
 }
 
-var schemeRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*$`)
+// isURLScheme reports whether s is a URL scheme: a letter, then letters,
+// digits, "+", "-" and ".". (Package regexp would make builds for browsers
+// larger.)
+func isURLScheme(s string) bool {
+	for i, c := range []byte(s) {
+		letter := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+		if !letter && (i == 0 || (c < '0' || c > '9') && c != '+' && c != '-' && c != '.') {
+			return false
+		}
+	}
+	return s != ""
+}
 
 // handlesScheme reports whether URLs of scheme reach OnOpenURL.
 func handlesScheme(scheme string) bool {
 	scheme = strings.ToLower(scheme)
-	for _, s := range strings.Split(packageURLSchemes, ",") {
+	for s := range strings.SplitSeq(packageURLSchemes, ",") {
 		if s != "" && strings.EqualFold(s, scheme) {
 			return true
 		}
@@ -75,21 +85,54 @@ func urlArgs(args []string) []string {
 	var urls []string
 	for _, a := range args {
 		// A single letter is a Windows drive, as in C:\.
-		if scheme, _, ok := strings.Cut(a, ":"); ok && len(scheme) > 1 && schemeRe.MatchString(scheme) && handlesScheme(scheme) {
+		if scheme, _, ok := strings.Cut(a, ":"); ok && len(scheme) > 1 && isURLScheme(scheme) && handlesScheme(scheme) {
 			urls = append(urls, a)
 		}
 	}
 	return urls
 }
 
+// SetOpenFileExtensions sets the additional extensions of file arguments
+// that reach OnOpenFile. It matches a filename's last extension, ignoring
+// case.
+// A leading dot and surrounding whitespace are ignored. Each call replaces
+// the runtime list; call it with none to clear it. Packaged
+// fileAssociations still apply, and they alone register the app with the
+// system's file manager.
+// Call before Run to include the initial command line. The running app's
+// list also applies to arguments forwarded by RequestSingleInstanceLock.
+func (a *Application) SetOpenFileExtensions(extensions ...string) {
+	var normalized map[string]struct{}
+	for _, ext := range extensions {
+		ext = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), "."))
+		if ext == "" {
+			continue
+		}
+		if normalized == nil {
+			normalized = make(map[string]struct{}, len(extensions))
+		}
+		normalized[ext] = struct{}{}
+	}
+	a.mu.Lock()
+	a.fileExtensions = normalized
+	a.mu.Unlock()
+}
+
 // fileArgs returns the command line arguments that are files the app
-// opens, of the extensions of its file associations, as absolute paths;
-// relative ones are relative to wd. Linux launchers may pass file URLs.
+// opens, as absolute paths. Relative paths use wd. Linux launchers may
+// pass file URLs.
 func fileArgs(args []string, wd string) []string {
-	if packageFileExtensions == "" {
+	App.mu.Lock()
+	registered := App.fileExtensions
+	App.mu.Unlock()
+	docs := documentExtensions()
+	if packageFileExtensions == "" && len(registered) == 0 && len(docs) == 0 {
 		return nil
 	}
-	exts := strings.Split(packageFileExtensions, ",")
+	var packaged []string
+	if packageFileExtensions != "" {
+		packaged = strings.Split(packageFileExtensions, ",")
+	}
 	var files []string
 	for _, a := range args {
 		p := a
@@ -99,7 +142,8 @@ func fileArgs(args []string, wd string) []string {
 				p = strings.TrimPrefix(p, `\`) // file:///C:/x
 			}
 		}
-		if !slices.Contains(exts, strings.TrimPrefix(strings.ToLower(filepath.Ext(p)), ".")) {
+		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(p)), ".")
+		if _, ok := registered[ext]; !ok && !slices.Contains(packaged, ext) && !docs[ext] {
 			continue
 		}
 		if !filepath.IsAbs(p) {
@@ -135,7 +179,7 @@ func deliverArgs(args []string, wd string) {
 // handler when others claim it too. Unregister it when the app is
 // uninstalled, for example with UnregisterURLScheme.
 func (a *Application) RegisterURLScheme(scheme string) error {
-	if !schemeRe.MatchString(scheme) {
+	if !isURLScheme(scheme) {
 		return fmt.Errorf("mygo: invalid URL scheme %q", scheme)
 	}
 	scheme = strings.ToLower(scheme)
@@ -152,7 +196,7 @@ func (a *Application) RegisterURLScheme(scheme string) error {
 // UnregisterURLScheme undoes RegisterURLScheme (Linux, Windows); URLs of
 // the scheme no longer reach the app unless mygo.config.ts declares it.
 func (a *Application) UnregisterURLScheme(scheme string) error {
-	if !schemeRe.MatchString(scheme) {
+	if !isURLScheme(scheme) {
 		return fmt.Errorf("mygo: invalid URL scheme %q", scheme)
 	}
 	scheme = strings.ToLower(scheme)
@@ -166,7 +210,7 @@ func (a *Application) UnregisterURLScheme(scheme string) error {
 // IsURLSchemeRegistered reports whether the system opens URLs of scheme
 // with this app.
 func (a *Application) IsURLSchemeRegistered(scheme string) bool {
-	if !schemeRe.MatchString(scheme) {
+	if !isURLScheme(scheme) {
 		return false
 	}
 	scheme = strings.ToLower(scheme)
@@ -175,5 +219,34 @@ func (a *Application) IsURLSchemeRegistered(scheme string) bool {
 }
 
 // launchArgs delivers the URLs and files the app was started with, once it
-// is ready.
-func launchArgs() { deliverArgs(os.Args[1:], startDir) }
+// is ready, then runs the functions waiting for that (main thread).
+func launchArgs() {
+	deliverArgs(os.Args[1:], startDir)
+	launch.Lock()
+	launch.done = true
+	fns := launch.fns
+	launch.fns = nil
+	launch.Unlock()
+	for _, fn := range fns {
+		fn()
+	}
+}
+
+var launch struct {
+	sync.Mutex
+	done bool
+	fns  []func()
+}
+
+// whenLaunched runs fn on the main thread once the app delivered the
+// files and URLs it was started with: right away when it did.
+func whenLaunched(fn func()) {
+	launch.Lock()
+	if !launch.done {
+		launch.fns = append(launch.fns, fn)
+		launch.Unlock()
+		return
+	}
+	launch.Unlock()
+	postMain(fn)
+}

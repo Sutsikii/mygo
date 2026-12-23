@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin && !ios
 
 package darwin
 
@@ -24,6 +24,10 @@ var (
 	iopsGetProvidingPowerSourceType   func(snapshot uintptr) id
 	cgEventSourceSecondsSinceLastType func(state int32, eventType uint32) float64
 
+	// cgEventGetLocation is CGEventGetLocation: where an event happened,
+	// in the display space of Core Graphics.
+	cgEventGetLocation func(event uintptr) NSPoint
+
 	cgDisplayIsBuiltin func(display uint32) bool
 	cgDisplayRotation  func(display uint32) float64
 	nsBeep             func()
@@ -34,6 +38,10 @@ var (
 	unregisterEventHotKey     func(ref uintptr) int32
 	installEventHandler       func(target, handler uintptr, numTypes uint32, list *eventTypeSpec, userData uintptr, outRef *uintptr) int32
 	getEventParameter         func(event uintptr, name, typ uint32, outType uintptr, size uintptr, outSize uintptr, data unsafe.Pointer) int32
+
+	// Text input sources: an ASCII field puts back the user's as it leaves.
+	tisCopyCurrentKeyboardInputSource func() uintptr
+	tisSelectInputSource              func(source uintptr) int32
 )
 
 // Called by address on every Signal, like the hot functions of objc.go.
@@ -71,6 +79,7 @@ func loadCF() {
 	}
 	purego.RegisterLibFunc(&cgEventSourceSecondsSinceLastType, libCG, "CGEventSourceSecondsSinceLastEventType")
 
+	purego.RegisterLibFunc(&cgEventGetLocation, libCG, "CGEventGetLocation")
 	purego.RegisterLibFunc(&cgDisplayIsBuiltin, libCG, "CGDisplayIsBuiltin")
 	purego.RegisterLibFunc(&cgDisplayRotation, libCG, "CGDisplayRotation")
 	purego.RegisterLibFunc(&nsBeep, libAppKit, "NSBeep")
@@ -80,6 +89,8 @@ func loadCF() {
 	purego.RegisterLibFunc(&unregisterEventHotKey, libCarbon, "UnregisterEventHotKey")
 	purego.RegisterLibFunc(&installEventHandler, libCarbon, "InstallEventHandler")
 	purego.RegisterLibFunc(&getEventParameter, libCarbon, "GetEventParameter")
+	purego.RegisterLibFunc(&tisCopyCurrentKeyboardInputSource, libCarbon, "TISCopyCurrentKeyboardInputSource")
+	purego.RegisterLibFunc(&tisSelectInputSource, libCarbon, "TISSelectInputSource")
 }
 
 // constString reads an exported NSString constant such as

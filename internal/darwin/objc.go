@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin && !ios
 
 // Package darwin implements the macOS backend (AppKit + WKWebView) in pure
 // Go: Objective-C is driven through the runtime with purego, no cgo.
@@ -7,6 +7,7 @@ package darwin
 import (
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -24,36 +25,52 @@ type NSRect struct {
 	Size   NSSize
 }
 
+// caFrameRateRange mirrors Core Animation's CAFrameRateRange.
+type caFrameRateRange struct{ Minimum, Maximum, Preferred float32 }
+
 var (
 	msgSendAddr      uintptr
 	msgSendSuperAddr uintptr
 
 	// Typed variants of objc_msgSend for float and struct arguments.
-	msgRect          func(obj id, sel objc.SEL) NSRect
-	msgSetRect       func(obj id, sel objc.SEL, r NSRect)
-	msgSetRectBool   func(obj id, sel objc.SEL, r NSRect, b bool)
-	msgRectForRect   func(obj id, sel objc.SEL, r NSRect, style uint) NSRect
-	msgRectToRect    func(obj id, sel objc.SEL, r NSRect) NSRect
-	msgFloat         func(obj id, sel objc.SEL) float64
-	msgSetFloat      func(obj id, sel objc.SEL, v float64)
-	msgSize          func(obj id, sel objc.SEL) NSSize
-	msgSetSize       func(obj id, sel objc.SEL, s NSSize)
-	msgSuperSetSize  func(sup uintptr, sel objc.SEL, s NSSize)
-	msgPoint         func(obj id, sel objc.SEL) NSPoint
-	msgSetPoint      func(obj id, sel objc.SEL, p NSPoint)
-	msgInitRect      func(obj id, sel objc.SEL, r NSRect) id
-	msgInitRectID    func(obj id, sel objc.SEL, r NSRect, a id) id
-	msgInitIDPoint   func(obj id, sel objc.SEL, a id, p NSPoint) id
-	msgInitWindow    func(obj id, sel objc.SEL, r NSRect, style uint, backing uint, deferFlag bool) id
-	msgColor         func(cls id, sel objc.SEL, r, g, b, a float64) id
-	msgOtherEvent    func(cls id, sel objc.SEL, typ uint, loc NSPoint, flags uint, ts float64, wn int, ctx id, subtype int16, d1, d2 int) id
-	msgPopUpMenu     func(menu id, sel objc.SEL, item id, loc NSPoint, view id) bool
-	msgNextEvent     func(app id, sel objc.SEL, mask uint64, until id, mode id, dequeue bool) id
-	msgPointFromView func(obj id, sel objc.SEL, p NSPoint, view id) NSPoint
-	msgDateSince     func(cls id, sel objc.SEL, seconds float64) id
-	msgFloatID       func(obj id, sel objc.SEL, v float64) id
-	msgMouseEvent    func(cls id, sel objc.SEL, typ uint, loc NSPoint, flags uint, ts float64, wn int, ctx id, eventNumber int, clickCount int, pressure float32) id
-	msgKeyEvent      func(cls id, sel objc.SEL, typ uint, loc NSPoint, flags uint, ts float64, wn int, ctx id, chars, charsIgnoring id, repeat bool, keyCode uint16) id
+	msgRect            func(obj id, sel objc.SEL) NSRect
+	msgSetRect         func(obj id, sel objc.SEL, r NSRect)
+	msgSetRectBool     func(obj id, sel objc.SEL, r NSRect, b bool)
+	msgRectForRect     func(obj id, sel objc.SEL, r NSRect, style uint) NSRect
+	msgRectToRect      func(obj id, sel objc.SEL, r NSRect) NSRect
+	msgConvertRectView func(obj id, sel objc.SEL, r NSRect, view id) NSRect
+	msgFloat           func(obj id, sel objc.SEL) float64
+	msgFloat32         func(obj id, sel objc.SEL) float32
+	msgSetFloat        func(obj id, sel objc.SEL, v float64)
+	msgSize            func(obj id, sel objc.SEL) NSSize
+	msgSetSize         func(obj id, sel objc.SEL, s NSSize)
+	msgSuperSetSize    func(sup uintptr, sel objc.SEL, s NSSize)
+	msgSuperFloat      func(sup uintptr, sel objc.SEL) float64
+	msgSuperPoint      func(sup uintptr, sel objc.SEL, p NSPoint) id
+	msgPoint           func(obj id, sel objc.SEL) NSPoint
+	msgSetPoint        func(obj id, sel objc.SEL, p NSPoint)
+	msgInitRect        func(obj id, sel objc.SEL, r NSRect) id
+	msgInitRectID      func(obj id, sel objc.SEL, r NSRect, a id) id
+	msgRectIDUint      func(obj id, sel objc.SEL, r NSRect, a id, n uint)
+	msgInitIDPoint     func(obj id, sel objc.SEL, a id, p NSPoint) id
+	msgInitWindow      func(obj id, sel objc.SEL, r NSRect, style uint, backing uint, deferFlag bool) id
+	msgColor           func(cls id, sel objc.SEL, r, g, b, a float64) id
+	msgOtherEvent      func(cls id, sel objc.SEL, typ uint, loc NSPoint, flags uint, ts float64, wn int, ctx id, subtype int16, d1, d2 int) id
+	msgPopUpMenu       func(menu id, sel objc.SEL, item id, loc NSPoint, view id) bool
+	msgNextEvent       func(app id, sel objc.SEL, mask uint64, until id, mode id, dequeue bool) id
+	msgPointFromView   func(obj id, sel objc.SEL, p NSPoint, view id) NSPoint
+	msgDateSince       func(cls id, sel objc.SEL, seconds float64) id
+	msgFloatID         func(obj id, sel objc.SEL, v float64) id
+	msgFloat2ID        func(obj id, sel objc.SEL, a, b float64) id
+	msgFontFamily      func(obj id, sel objc.SEL, family id, traits uint, weight int, size float64) id
+	msgMouseEvent      func(cls id, sel objc.SEL, typ uint, loc NSPoint, flags uint, ts float64, wn int, ctx id, eventNumber int, clickCount int, pressure float32) id
+	msgHitTest         func(obj id, sel objc.SEL, p NSPoint) id
+	msgKeyEvent        func(cls id, sel objc.SEL, typ uint, loc NSPoint, flags uint, ts float64, wn int, ctx id, chars, charsIgnoring id, repeat bool, keyCode uint16) id
+	msgDrawImage       func(obj id, sel objc.SEL, dst, src NSRect, op uint, fraction float64)
+	msgInitBitmap      func(obj id, sel objc.SEL, planes uintptr, width, height, bitsPerSample, samplesPerPixel int, alpha, planar bool, colorSpace id, bytesPerRow, bitsPerPixel int) id
+	msgInitTextTab     func(obj id, sel objc.SEL, alignment uint, location float64, options id) id
+	msgInitMenuTrack   func(obj id, sel objc.SEL, r NSRect, options uint, owner, info id) id
+	msgSetRateRange    func(obj id, sel objc.SEL, r caFrameRateRange)
 
 	blockCopy    func(block uintptr) uintptr
 	blockRelease func(block uintptr)
@@ -93,7 +110,6 @@ func load() {
 		libCF = mustDlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
 		libCG = mustDlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
 		libAppKit = mustDlopen("/System/Library/Frameworks/AppKit.framework/AppKit")
-		libWebKit = mustDlopen("/System/Library/Frameworks/WebKit.framework/WebKit")
 		libCarbon = mustDlopen("/System/Library/Frameworks/Carbon.framework/Carbon")
 		libCoreServices = mustDlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices")
 		// Optional frameworks, loaded so their classes are registered.
@@ -122,17 +138,27 @@ func load() {
 		purego.RegisterFunc(&msgRect, stret)
 		purego.RegisterFunc(&msgRectForRect, stret)
 		purego.RegisterFunc(&msgRectToRect, stret)
+		purego.RegisterFunc(&msgConvertRectView, stret)
 		purego.RegisterFunc(&msgSetRect, msgSendAddr)
+		purego.RegisterFunc(&msgDrawImage, msgSendAddr)
+		purego.RegisterFunc(&msgInitBitmap, msgSendAddr)
+		purego.RegisterFunc(&msgInitTextTab, msgSendAddr)
+		purego.RegisterFunc(&msgInitMenuTrack, msgSendAddr)
+		purego.RegisterFunc(&msgSetRateRange, msgSendAddr)
 		purego.RegisterFunc(&msgSetRectBool, msgSendAddr)
 		purego.RegisterFunc(&msgFloat, msgSendAddr)
+		purego.RegisterFunc(&msgFloat32, msgSendAddr)
 		purego.RegisterFunc(&msgSetFloat, msgSendAddr)
 		purego.RegisterFunc(&msgSize, msgSendAddr)
 		purego.RegisterFunc(&msgSetSize, msgSendAddr)
 		purego.RegisterFunc(&msgSuperSetSize, msgSendSuperAddr)
+		purego.RegisterFunc(&msgSuperFloat, msgSendSuperAddr)
+		purego.RegisterFunc(&msgSuperPoint, msgSendSuperAddr)
 		purego.RegisterFunc(&msgPoint, msgSendAddr)
 		purego.RegisterFunc(&msgSetPoint, msgSendAddr)
 		purego.RegisterFunc(&msgInitRect, msgSendAddr)
 		purego.RegisterFunc(&msgInitRectID, msgSendAddr)
+		purego.RegisterFunc(&msgRectIDUint, msgSendAddr)
 		purego.RegisterFunc(&msgInitIDPoint, msgSendAddr)
 		purego.RegisterFunc(&msgInitWindow, msgSendAddr)
 		purego.RegisterFunc(&msgColor, msgSendAddr)
@@ -142,8 +168,11 @@ func load() {
 		purego.RegisterFunc(&msgPointFromView, msgSendAddr)
 		purego.RegisterFunc(&msgDateSince, msgSendAddr)
 		purego.RegisterFunc(&msgFloatID, msgSendAddr)
+		purego.RegisterFunc(&msgFloat2ID, msgSendAddr)
+		purego.RegisterFunc(&msgFontFamily, msgSendAddr)
 		purego.RegisterFunc(&msgKeyEvent, msgSendAddr)
 		purego.RegisterFunc(&msgMouseEvent, msgSendAddr)
+		purego.RegisterFunc(&msgHitTest, msgSendAddr)
 
 		poolPushFn = mustDlsym(libObjC, "objc_autoreleasePoolPush")
 		poolPopFn = mustDlsym(libObjC, "objc_autoreleasePoolPop")
@@ -185,6 +214,9 @@ func class(name string) id {
 	if ok {
 		return c
 	}
+	if webKitClass(name) {
+		openWebKit()
+	}
 	c = id(objc.GetClass(name))
 	if c == 0 {
 		panic("mygo: Objective-C class " + name + " not found")
@@ -196,7 +228,15 @@ func class(name string) id {
 }
 
 // hasClass reports whether a class exists (for APIs of newer macOS versions).
-func hasClass(name string) bool { return objc.GetClass(name) != 0 }
+func hasClass(name string) bool {
+	if webKitClass(name) {
+		if !webViewBuilt {
+			return false
+		}
+		openWebKit()
+	}
+	return objc.GetClass(name) != 0
+}
 
 // send sends a message whose arguments are integers or pointers. Go
 // pointers converted in the call, as in uintptr(unsafe.Pointer(&x)), are
@@ -287,8 +327,19 @@ func sendSuperSize(self id, className string, s objc.SEL, size NSSize) {
 	msgSuperSetSize(superOf(self, className, &pin), s, size)
 }
 
+// sendSuperPoint is sendSuper for a method taking an NSPoint and
+// returning an object, as hitTest:.
+func sendSuperPoint(self id, className string, s objc.SEL, p NSPoint) id {
+	var pin runtime.Pinner
+	defer pin.Unpin()
+	return msgSuperPoint(superOf(self, className, &pin), s, p)
+}
+
+// respondsTo reports whether obj answers selector. It answers false for
+// "", which is what a private selector of spi.go is in a build for the Mac
+// App Store (spi_appstore.go).
 func respondsTo(obj id, selector string) bool {
-	return obj != 0 && sendBool(obj, "respondsToSelector:", uintptr(sel(selector)))
+	return obj != 0 && selector != "" && sendBool(obj, "respondsToSelector:", uintptr(sel(selector)))
 }
 
 func boolArg(b bool) uintptr {
@@ -394,6 +445,26 @@ func goBytes(data id) []byte {
 }
 
 func nsURL(s string) id { return send(class("NSURL"), "URLWithString:", uintptr(nsString(s))) }
+
+// filePathURLBytes resolves a file reference URL (file:///.file/id=…,
+// which Finder puts on the pasteboard when it drags or copies files) to a
+// file URL of its path. Other URLs come back unchanged.
+func filePathURLBytes(b []byte) []byte {
+	s := strings.TrimRight(string(b), "\x00")
+	if !strings.HasPrefix(s, "file:///.file/") {
+		return b
+	}
+	u := nsURL(s)
+	if u == 0 {
+		return b
+	}
+	if p := send(u, "filePathURL"); p != 0 {
+		if r := goString(send(p, "absoluteString")); r != "" {
+			return []byte(r)
+		}
+	}
+	return b
+}
 
 func fileURL(path string) id {
 	return send(class("NSURL"), "fileURLWithPath:", uintptr(nsString(path)))

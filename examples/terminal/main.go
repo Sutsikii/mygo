@@ -10,15 +10,20 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/terminal"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 func main() {
 	mygo.App.WhenReady(func() {
+		// The window shows the terminal, so it comes second, but the shell
+		// may set its title before it exists: the callbacks, on a goroutine
+		// of the terminal, wait for it.
 		var win *mygo.Window
+		ready := make(chan struct{})
 		term, err := terminal.New(terminal.Options{
-			OnTitle: func(title string) { win.SetTitle(title) },
-			OnExit:  func(int) { win.Close() },
+			OnTitle: func(title string) { <-ready; win.SetTitle(title) },
+			OnExit:  func(int) { <-ready; win.Close() },
 		})
 		if err != nil {
 			log.Fatal(err)
@@ -27,10 +32,11 @@ func main() {
 			Title:  "Terminal",
 			Width:  760,
 			Height: 480,
-			Content: ui.View(func(c *ui.Context) {
-				terminal.View(c, term).Fill().AutoFocus()
+			Content: ui.View(func() {
+				terminal.View(term).Style(s.Width(s.Fill), s.Height(s.Fill)).Focus()
 			}),
 		})
+		close(ready)
 		win.OnClosed(func() { term.Close() })
 	})
 	if err := mygo.App.Run(); err != nil {
