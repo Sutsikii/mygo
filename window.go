@@ -512,6 +512,10 @@ type Window struct {
 	// after creating a window or during a navigation are not lost.
 	held     []message
 	domReady bool
+	// pageSink, set for the browser tab of `mygo dev` a Window stands for
+	// (devbrowser.go), takes the scripts of messages for the page, which a
+	// web view would run.
+	pageSink func(js string)
 
 	onClose            listeners[func(*CloseEvent)]
 	onClosed           listeners[func()]
@@ -2324,7 +2328,7 @@ func (w *Window) flush() {
 	w.outbox = nil
 	w.flushing = false
 	w.outMu.Unlock()
-	if w.native == nil || len(msgs) == 0 {
+	if (w.native == nil && w.pageSink == nil) || len(msgs) == 0 {
 		return
 	}
 	size := 64
@@ -2344,7 +2348,22 @@ func (w *Window) flush() {
 	}
 	js = append(js, "])"...)
 	// js is not used again, so the script can share its memory.
-	w.native.Eval(unsafe.String(unsafe.SliceData(js), len(js)))
+	script := unsafe.String(unsafe.SliceData(js), len(js))
+	if w.native == nil {
+		w.pageSink(script)
+		return
+	}
+	w.native.Eval(script)
+}
+
+// releaseHeld records that the page's DOM is ready: the events held for
+// it go with the next flush.
+func (w *Window) releaseHeld() {
+	w.outMu.Lock()
+	w.domReady = true
+	w.outbox = append(w.outbox, w.held...)
+	w.held = nil
+	w.outMu.Unlock()
 }
 
 // OnClose is called when the window is about to close. Call
